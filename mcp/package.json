@@ -9,7 +9,7 @@
     "token": "node get-token.mjs"
   },
   "engines": {
-    "node": ">=20"
+    "node": ">=20.12"
   },
   "dependencies": {
     "@modelcontextprotocol/server": "2.4.0",

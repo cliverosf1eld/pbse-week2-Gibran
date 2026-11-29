@@ -17,11 +17,13 @@ The MCP server is a thin adapter. It does not connect directly to PostgreSQL and
 
 All four tools are read-only. The MCP server does not create, cancel, or retire bookings/courts.
 
+`search_courts` applies its `query` and `availableOnly` filters in the adapter. When either is set, it reads up to 10 API pages and stops once it has at least `limit` matches, so a court on a later page is not reported as missing. If it returns a `nextCursor`, there are courts it did not search yet.
+
 ## Requirements
 
-- Node.js 20 or newer
+- Node.js 20.12 or newer (the server uses `util.parseEnv`)
 - The Badminton Booking API running locally at `http://localhost:3000`, or another API URL that accepts the same Keycloak token
-- A Keycloak access token issued by the same Keycloak realm used by the API, with `courts:read` and `bookings:read`
+- The local Keycloak from `infra/` running on `http://localhost:8080`
 - VS Code with an MCP-compatible agent host (or another MCP host)
 
 ## Install
@@ -30,61 +32,65 @@ From the repository root:
 
 ```bash
 cd mcp
-npm install
+npm ci
 cp .env.example .env
 ```
 
-Edit `mcp/.env` and paste a short-lived Keycloak token:
+Edit `mcp/.env` and fill in a local test account (see the root README for the list):
 
 ```dotenv
 BOOKING_API_BASE_URL=http://localhost:3000/v1
-BOOKING_ACCESS_TOKEN=paste_a_short_lived_access_token_here
+BOOKING_ACCESS_TOKEN=
+KEYCLOAK_USERNAME=student-a
+KEYCLOAK_PASSWORD=password
 ```
+
+Then fetch a token:
+
+```bash
+npm run token
+```
+
+This runs the `test-cli` password grant against the local Keycloak and writes the new `BOOKING_ACCESS_TOKEN` into `mcp/.env`. The script rewrites the whole file, so comments in it are not kept.
 
 Never commit `mcp/.env`. The repository's root `.gitignore` already ignores `.env` files and `node_modules/`.
 
-To make the variables available to VS Code's native MCP configuration, load them into the environment before launching VS Code from the same terminal:
+## Token refresh
+
+Local tokens live for 5 minutes. When a tool returns a 401, run `npm run token` in `mcp/` again and retry. The server re-reads `mcp/.env` on every tool call, so there is no need to restart VS Code or the MCP server.
+
+The server reads `BOOKING_API_BASE_URL` and `BOOKING_ACCESS_TOKEN` from `mcp/.env` first, then from its process environment.
+
+The password grant and the demo password are for local coursework testing only. Do not use them in a production environment, and do not paste tokens into chat, README files, screenshots, or GitHub.
+
+## Configure the MCP host
+
+### VS Code Copilot
+
+The repository includes a root `.mcp.json` for the native Copilot MCP configuration. It starts `node mcp/server.mjs` and holds no token or environment values. Open the repository root as the workspace, open Copilot Chat in Agent mode, and make sure the `badminton-booking` MCP server is enabled.
+
+The older `.vscode/mcp.json` editor-managed format is separate and should not be mixed with this configuration.
+
+### Claude Code
+
+Claude Code reads the same root `.mcp.json` when started from the repository root. If the server shows as failed to connect, check that `npm ci` has been run in `mcp/`.
+
+### MCP Inspector
 
 ```bash
-set -a
-source mcp/.env
-set +a
-code .
+npx @modelcontextprotocol/inspector node mcp/server.mjs
 ```
 
-The `code` command must be available in your shell. The repository's root `.mcp.json` references these environment variables and contains no token value.
+## Before the demo
 
-## Local test token (development only)
-
-The checked-in Keycloak realm includes a `test-cli` client with Direct Access Grants enabled and local demonstration accounts listed in the root README. This is for local coursework testing only; do not use the password grant or the demo password in a production environment.
-
-With the local Keycloak container running on `http://localhost:8080`, request a token for the `student-a` test account. The optional `bookings:read` scope is requested explicitly; `courts:read` is a default scope for this local client:
-
-```bash
-curl -sS -X POST \
-  'http://localhost:8080/realms/badminton-booking/protocol/openid-connect/token' \
-  -H 'Content-Type: application/x-www-form-urlencoded' \
-  --data-urlencode 'client_id=test-cli' \
-  --data-urlencode 'grant_type=password' \
-  --data-urlencode 'username=student-a' \
-  --data-urlencode 'password=password' \
-  --data-urlencode 'scope=openid bookings:read'
-```
-
-Copy the `access_token` value from the JSON response into `mcp/.env`. The token is short-lived. If the API returns 401, obtain a fresh token and replace it. Do not paste tokens into chat, README files, screenshots, or GitHub.
-
-## Configure VS Code Copilot
-
-The repository includes a root `.mcp.json` for the native Copilot MCP configuration. Once `mcp/.env` exists and `npm install` has completed, launch VS Code from the terminal where you loaded those variables. Open Copilot Chat in Agent mode and make sure the `badminton-booking` MCP server is enabled.
-
-VS Code's current native Copilot configuration reads `.mcp.json` and supports environment-variable references. The older `.vscode/mcp.json` editor-managed format is separate and should not be mixed with this configuration.
+The seeded bookings (`bkg_ownedByA`, `bkg_ownedByB`) are owned by the literal strings `student-a` and `student-b`, which match the tokens the service tests mint. A real Keycloak token carries the user's UUID as `sub`, so those bookings are invisible to it. Sign in to the web app as `student-a` and book a court first, so `list_visible_bookings` has something to return.
 
 ## Example prompts
 
 - "Find all active courts at UGM Sports Hall."
 - "Which courts are active and available?"
 - "Show me my confirmed bookings."
-- "Get the details for booking bkg_ownedByA."
+- "Show my bookings, then give me the details of the first one."
 
 The model should call the MCP tools, read their results, and answer from the returned API data. It must not invent court or booking identifiers.
 
@@ -92,7 +98,8 @@ The model should call the MCP tools, read their results, and answer from the ret
 
 Tool errors include `retryable` and `nextStep` fields:
 
-- `401`: obtain a fresh token from the same Keycloak realm.
+- No token: copy `.env.example` to `.env`, fill in the test account, and run `npm run token`.
+- `401`: run `npm run token` in `mcp/`, then retry once.
 - `403`: obtain a token carrying the required read scope; repeating the same call with the same token will not help.
 - `404`: verify the identifier. For bookings, the API intentionally hides whether a record is absent or owned by another caller.
 - `400`/`422`: correct the request; do not repeat unchanged.
@@ -100,6 +107,18 @@ Tool errors include `retryable` and `nextStep` fields:
 
 Diagnostics are written to stderr. Standard output is reserved for MCP protocol messages.
 
+## Troubleshooting
+
+**`npm run token` fails with `invalid_scope` for `bookings:read`.** The realm in the repository grants it, so the running Keycloak is probably on an older copy of the realm. `--import-realm` skips a realm that already exists in the `keycloak_data` volume, and the first realm export (18 September) had no `bookings:read` scope. Reset the volume so the current realm is imported. This deletes local Keycloak data only:
+
+```bash
+cd infra
+docker compose -f docker-compose.auth.yml down -v
+KC_ADMIN_PASSWORD=<any> docker compose -f docker-compose.auth.yml up
+```
+
+To confirm before resetting, open the Keycloak admin console and check Clients → `test-cli` → Client scopes for `bookings:read`.
+
 ## Security boundary
 
-The MCP process receives a short-lived bearer token through a local environment variable. The token is not stored in the repository. The API verifies that token and enforces the same scope and object-visibility rules used by the web/mobile clients. The model cannot use tools that the MCP server does not register. This coursework version intentionally provides only read tools; consequential booking actions remain in the existing application.
+The MCP process reads a short-lived bearer token from the git-ignored `mcp/.env`. The token is not stored in the repository. The API verifies that token and enforces the same scope and object-visibility rules used by the web/mobile clients. The model cannot use tools that the MCP server does not register. This coursework version intentionally provides only read tools; consequential booking actions remain in the existing application.

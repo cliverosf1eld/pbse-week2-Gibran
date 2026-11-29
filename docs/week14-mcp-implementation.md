@@ -17,12 +17,12 @@ Add one AI-powered workflow to the Badminton Court Booking System using the Mode
 
 | Tool | Description | Existing API operation |
 |---|---|---|
-| `search_courts` | Searches a page of courts by status, text and availability | `GET /v1/courts` |
+| `search_courts` | Searches courts by status, text and availability | `GET /v1/courts` |
 | `get_court_details` | Retrieves one court using its exact ID | `GET /v1/courts/{courtId}` |
 | `list_visible_bookings` | Lists bookings visible to the authenticated caller | `GET /v1/bookings` |
 | `get_booking_details` | Retrieves one visible booking | `GET /v1/bookings/{bookingId}` |
 
-`search_courts` applies its optional text and availability filters to the API page returned. It uses the API's existing `status`, `limit`, and `cursor` parameters and returns `nextCursor` so the host can continue pagination.
+`search_courts` uses the API's existing `status`, `limit`, and `cursor` parameters. The API has no text search, so the optional text and availability filters are applied in the adapter. A filter applied to one page alone would report "no courts found" whenever the matches were on a later page. So when a filter is set, the tool follows `nextCursor` itself until it has at least `limit` matches, with a cap of 10 pages per call. It always stops on a page boundary, so the `nextCursor` it returns never skips or repeats a court. If that cursor is present, the result says the search is incomplete, and the host is told to continue before telling the user that nothing matched.
 
 ## Architecture
 
@@ -36,7 +36,7 @@ The MCP server is an adapter. It does not connect directly to PostgreSQL and doe
 
 ## Authentication and safety
 
-The MCP process receives a short-lived Keycloak access token through a local environment variable. The token is not stored in the repository. The service continues to enforce `courts:read` and `bookings:read` and the caller's booking visibility. There is no `ownerId` input to the booking tools.
+The MCP process reads a short-lived Keycloak access token from the git-ignored `mcp/.env`, falling back to its process environment. It re-reads the file on every call, so `npm run token` can replace an expired token in the middle of a demo without restarting the host. The token is not stored in the repository. The service continues to enforce `courts:read` and `bookings:read` and the caller's booking visibility. There is no `ownerId` input to the booking tools.
 
 The four tools are read-only. This version does not expose booking creation, cancellation, or court retirement, so the agent cannot perform those consequential actions. Errors tell the host whether a retry can help and what the next action should be.
 

@@ -33,6 +33,7 @@ This repository contains the codebase and deliverables developed during Week 2 o
 pbse-week2-Gibran/
 ├── openapi.yaml          # The contract: every operation, scope and response
 ├── vercel.json           # One Vercel project, two services: web and api
+├── .mcp.json             # Registers the MCP server with VS Code / Claude Code
 ├── web/                  # Browser client (React + Vite)
 │   └── src/
 │       ├── views/        # One component per screen
@@ -46,6 +47,7 @@ pbse-week2-Gibran/
 │   ├── db/               # schema.sql, seed.sql, apply.js
 │   └── tests/            # authz, cors and conditional suites
 ├── infra/                # Keycloak (docker compose + realm export)
+├── mcp/                  # Week 14 MCP server: read-only tools over the API
 ├── spec/                 # Contract tooling: Redocly lint/docs, Prism mock
 ├── tests/contract/       # Schemathesis contract suite run in CI
 ├── docs/                 # Deployment guide, ADRs, A.9 runbook, checklists
@@ -450,6 +452,41 @@ that should be able to obtain them. There is one web client for everybody.
 The reasoning, and why this does not reverse the Session 4 decision to
 authorise on scopes rather than roles, is in
 `docs/decisions/0004-peran-dan-penerbitan-scope.md`.
+
+## Week 14 — MCP Court Discovery Assistant
+
+This project includes a local MCP server that lets an AI host discover
+badminton courts and inspect bookings through the existing REST API.
+
+The MCP server is a thin adapter in `mcp/server.mjs`. It exposes four
+read-only intent tools: `search_courts`, `get_court_details`,
+`list_visible_bookings`, and `get_booking_details`. These call the existing
+`GET /v1/courts`, `GET /v1/courts/{courtId}`, `GET /v1/bookings`, and
+`GET /v1/bookings/{bookingId}` operations. The MCP server does not connect
+directly to PostgreSQL or duplicate the API's authorization and ownership
+rules.
+
+The API continues to enforce the `courts:read` and `bookings:read` scopes.
+Booking visibility is derived from the authenticated token; the MCP tools do
+not accept an `ownerId`. All four tools are read-only, so the agent cannot
+create or cancel bookings or retire courts.
+
+For setup and demonstration instructions, see [`mcp/README.md`](mcp/README.md)
+and [`docs/week14-mcp-implementation.md`](docs/week14-mcp-implementation.md).
+
+### Before the live demo
+
+- **Token.** Run `npm run token` in `mcp/` to put a fresh token in
+  `mcp/.env`. Tokens last 5 minutes. The server re-reads the file on every
+  call, so after a 401 you only need to run the command again. There is no
+  need to restart VS Code.
+- **Keycloak.** If `npm run token` fails with `invalid_scope` for
+  `bookings:read`, the local Keycloak volume probably holds an old copy of
+  the realm. The reset command is under Troubleshooting in `mcp/README.md`.
+  Keycloak will not start without `KC_ADMIN_PASSWORD` set.
+- **Bookings.** The seeded bookings belong to the literal subject
+  `student-a`, not to the real Keycloak user. Book a court as `student-a` in
+  the web app first, so `list_visible_bookings` has something to show.
 
 ## Deployment
 

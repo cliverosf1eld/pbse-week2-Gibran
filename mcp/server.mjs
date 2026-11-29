@@ -10,6 +10,8 @@ const SERVER_NAME = "badminton-booking";
 const SERVER_VERSION = "1.0.0";
 const DEFAULT_API_BASE_URL = "http://localhost:3000/v1";
 const REQUEST_TIMEOUT_MS = 12_000;
+// search_courts reads at most this many API pages per call when it filters.
+const MAX_FILTER_PAGES = 10;
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ENV_PATH = path.join(__dirname, ".env");
@@ -67,10 +69,10 @@ async function apiGet(path, query = {}) {
 
   if (!accessToken) {
     throw new ApiError({
-      message: "BOOKING_ACCESS_TOKEN is not configured.",
+      message: "BOOKING_ACCESS_TOKEN is not set in mcp/.env.",
       retryable: false,
       nextStep:
-        "Set BOOKING_ACCESS_TOKEN in the environment used to launch the MCP host. For local development, copy mcp/.env.example to mcp/.env, then export its values before launching VS Code. Never commit mcp/.env."
+        "Copy mcp/.env.example to mcp/.env, fill in KEYCLOAK_USERNAME and KEYCLOAK_PASSWORD, run npm run token in mcp/, then retry once. The server re-reads mcp/.env on every call, so the MCP host does not need a restart. Never commit mcp/.env."
     });
   }
 
@@ -92,7 +94,7 @@ async function apiGet(path, query = {}) {
         : `Could not reach the booking API: ${error?.message || "network error"}`,
       retryable: true,
       nextStep:
-        "Check that the API is running and BOOKING_API_BASE_URL points to its /v1 base URL. Retry once after the service is reachable."
+        "Check that the API is running and that BOOKING_API_BASE_URL in mcp/.env points to its /v1 base URL. Retry once after the service is reachable."
     });
   }
 
@@ -194,16 +196,16 @@ function createServer() {
     {
       title: "Search badminton courts",
       description:
-        "Read-only search of the Badminton Court Booking System. Calls GET /v1/courts using the API's supported status, limit, and cursor parameters. The optional query text and availableOnly filter are applied by this MCP adapter to the returned page (query matches court name, location, or courtType). Only courts with status=active AND isAvailable=true are bookable. If nextCursor is returned, call this tool again with the same filters and that cursor to continue searching. Use only court IDs returned by this tool; never invent an ID.",
+        `Read-only search of the Badminton Court Booking System. Calls GET /v1/courts using the API's supported status, limit, and cursor parameters. The optional query text (case-insensitive match on court name, location, or courtType) and availableOnly filter are applied by this MCP adapter. When either filter is set, the tool reads up to ${MAX_FILTER_PAGES} API pages of \`limit\` courts each and stops once it has at least \`limit\` matches, so it can return slightly more than \`limit\`. Only courts with status=active AND isAvailable=true are bookable. If nextCursor is returned, more courts exist that this call did not search: call this tool again with the same filters and that cursor before telling the user that nothing matched. Use only court IDs returned by this tool; never invent an ID.`,
       inputSchema: z.object({
         query: z.string().trim().max(120).optional()
-          .describe("Optional case-insensitive text matched against court name, location, and court type on this page."),
+          .describe("Optional case-insensitive text matched against court name, location, and court type."),
         status: z.enum(["active", "retired"]).optional()
           .describe("Optional server-side status filter. Omit to include both active and retired courts."),
         availableOnly: z.boolean().default(false)
           .describe("When true, keep only courts whose status is active and isAvailable is true."),
         limit: z.number().int().min(1).max(100).default(20)
-          .describe("Number of courts requested from the API page; minimum 1, maximum 100."),
+          .describe("API page size; minimum 1, maximum 100. When query or availableOnly is set, the tool keeps reading pages until it has at least this many matches."),
         cursor: z.string().optional()
           .describe("Opaque nextCursor returned by a previous search_courts call. Pass it unchanged to read the next page.")
       }),
@@ -211,10 +213,12 @@ function createServer() {
     },
     async ({ query, status, availableOnly, limit, cursor }) =>
       runTool(async () => {
-        const page = await apiGet("courts", { status, limit, cursor });
         const normalizedQuery = query?.toLocaleLowerCase();
+        const filtering = Boolean(normalizedQuery) || availableOnly;
+        // An available court is always active, so let the API drop retired ones.
+        const apiStatus = availableOnly && !status ? "active" : status;
 
-        const items = (Array.isArray(page?.items) ? page.items : []).filter((court) => {
+        const matches = (court) => {
           if (availableOnly && !(court.status === "active" && court.isAvailable === true)) {
             return false;
           }
@@ -227,7 +231,32 @@ function createServer() {
             .toLocaleLowerCase();
 
           return searchable.includes(normalizedQuery);
-        });
+        };
+
+        // Without a filter, one API page is the answer. With one, a page can hold
+        // no matches while later pages do, so keep reading whole pages until there
+        // are enough matches. Stopping on a page boundary means nextCursor never
+        // skips or repeats a court.
+        const items = [];
+        let nextCursor = cursor;
+        let pagesScanned = 0;
+
+        do {
+          const page = await apiGet("courts", { status: apiStatus, limit, cursor: nextCursor });
+          pagesScanned += 1;
+          const pageItems = Array.isArray(page?.items) ? page.items : [];
+          items.push(...(filtering ? pageItems.filter(matches) : pageItems));
+          nextCursor = page?.nextCursor || null;
+        } while (filtering && nextCursor && items.length < limit && pagesScanned < MAX_FILTER_PAGES);
+
+        let note;
+        if (nextCursor && items.length === 0) {
+          note = `No matching courts in the ${pagesScanned} API page(s) searched, but more courts exist. Call search_courts again with the same filters and this nextCursor before concluding that nothing matches.`;
+        } else if (nextCursor) {
+          note = "More courts exist after these results. To see them, call search_courts again with the same filters and the returned nextCursor.";
+        } else {
+          note = `Searched to the end of the court list (${pagesScanned} API page(s)).`;
+        }
 
         return {
           items,
@@ -238,10 +267,9 @@ function createServer() {
             availableOnly,
             limit
           },
-          nextCursor: page?.nextCursor || null,
-          note: page?.nextCursor
-            ? "More API results are available. Continue with the same filters and the returned nextCursor."
-            : "This is the last API page."
+          pagesScanned,
+          nextCursor,
+          note
         };
       })
   );
@@ -296,7 +324,7 @@ function createServer() {
         "Read-only lookup of one booking. Calls GET /v1/bookings/{bookingId}. The bookingId must come from list_visible_bookings or another trusted project response. The API intentionally returns the same 404 for a booking that does not exist and one the caller is not allowed to read; do not infer which case occurred.",
       inputSchema: z.object({
         bookingId: z.string().regex(/^bkg_[A-Za-z0-9]{3,}$/)
-          .describe("Exact booking ID returned by list_visible_bookings, for example bkg_ownedByA.")
+          .describe("Exact booking ID returned by list_visible_bookings. It starts with bkg_; copy it unchanged.")
       }),
       annotations: readOnlyAnnotations
     },
