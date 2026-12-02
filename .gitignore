@@ -144,3 +144,4 @@ vite.config.ts.timestamp-*
 
 # schemathesis local run cache
 .schemathesis/
+CLAUDE.md

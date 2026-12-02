@@ -14,6 +14,8 @@ This repository contains the codebase and deliverables developed during Week 2 o
 * Deployment URL: https://pbse-week2.vercel.app (web application) — the API is served from the same address under `/v1`
 * Deploying: docs/deployment.md, and [Deployment](#deployment) below
 * Run the mock: cd spec && npm install && npm run mock
+* **Running it locally:** [Running the application](#running-the-application)
+* **AI-powered workflow (Week 14):** an MCP server lets an AI assistant search courts, read the student's bookings and book a court through the API. See [Week 14 — AI booking assistant over MCP](#week-14--ai-booking-assistant-over-mcp)
 
 ---
 
@@ -47,12 +49,98 @@ pbse-week2-Gibran/
 │   ├── db/               # schema.sql, seed.sql, apply.js
 │   └── tests/            # authz, cors and conditional suites
 ├── infra/                # Keycloak (docker compose + realm export)
-├── mcp/                  # Week 14 MCP server: read-only tools over the API
+├── mcp/                  # Week 14 MCP server: AI tools over the API, with tests
 ├── spec/                 # Contract tooling: Redocly lint/docs, Prism mock
 ├── tests/contract/       # Schemathesis contract suite run in CI
 ├── docs/                 # Deployment guide, ADRs, A.9 runbook, checklists
-└── .github/workflows/    # CI: the contract job
+└── .github/workflows/    # CI: the contract job and the MCP tests
 ```
+
+## Running the application
+
+Everything runs locally. You need Node.js 20.12 or newer, Docker (for
+Keycloak) and an empty PostgreSQL database. Start the parts in this order,
+each in its own terminal, from the repository root.
+
+### 1. Keycloak (sign-in) on port 8080
+
+```bash
+cd infra
+KC_ADMIN_PASSWORD=<choose-one> docker compose -f docker-compose.auth.yml up
+```
+
+On first start Keycloak imports the `badminton-booking` realm with the six
+test accounts listed under [Test accounts](#test-accounts-for-the-demonstration).
+It skips the import if a realm already exists in its data volume. If you ran
+Keycloak from an older copy of this repository, reset the volume once with
+`docker compose -f docker-compose.auth.yml down -v`.
+
+### 2. The API on port 3000
+
+```bash
+cd service
+cp .env.example .env
+npm install
+npm run db:setup      # creates the tables and loads the seed courts and bookings
+npm start
+```
+
+Before `npm run db:setup`, fill in `service/.env`. It needs `DATABASE_URL`
+(for a local database:
+`postgres://postgres:<password>@localhost:5432/badminton_booking`) and the
+Keycloak values:
+
+```dotenv
+OIDC_ISSUER=http://localhost:8080/realms/badminton-booking
+OIDC_JWKS_URI=http://localhost:8080/realms/badminton-booking/protocol/openid-connect/certs
+OIDC_AUDIENCE=badminton-api
+```
+
+`curl http://localhost:3000/health` should answer `200`.
+
+### 3. The web client on port 5173
+
+```bash
+cd web
+cp .env.example .env.local
+npm install
+npm run dev
+```
+
+Open http://localhost:5173 and sign in as `student-a` with the password
+`password`.
+
+### 4. The MCP server and an AI assistant
+
+```bash
+cd mcp
+npm ci
+cp .env.example .env  # set KEYCLOAK_USERNAME=student-a and KEYCLOAK_PASSWORD=password
+npm run token         # fetches an access token from Keycloak into mcp/.env
+```
+
+Open the repository root in VS Code, open Copilot Chat in **Agent** mode and
+enable the `badminton-booking` server, which the root `.mcp.json`
+registers. Claude Code picks up the same `.mcp.json` when started in the
+repository root. To call the tools by hand without an AI assistant, run
+`npx @modelcontextprotocol/inspector node mcp/server.mjs`.
+
+Tokens last 5 minutes. When a tool reports `unauthenticated`, run
+`npm run token` again. The server re-reads `mcp/.env` on every call, so
+nothing needs restarting.
+
+### 5. Tests
+
+| Part | Command | Needs |
+|---|---|---|
+| MCP server | `cd mcp && npm test` | Nothing: it runs against a fake API |
+| API | `cd service && npm test` | A throwaway Postgres in `DATABASE_URL` (never the deployed one) |
+| Web client | `cd web && npm test` | Nothing |
+| Contract | `cd service && npm run test:contract` | A running API, a token in `TOKEN`, and Schemathesis |
+
+CI runs the contract suite (`.github/workflows/contract.yml`) and the MCP
+tests (`.github/workflows/mcp.yml`). The mobile client has its own
+instructions in `mobile/README.md`.
 
 ## A.1 Application Workflows
 
@@ -453,33 +541,153 @@ The reasoning, and why this does not reverse the Session 4 decision to
 authorise on scopes rather than roles, is in
 `docs/decisions/0004-peran-dan-penerbitan-scope.md`.
 
-## Week 14 — MCP Court Discovery Assistant
+## Week 14 — AI booking assistant over MCP
 
-This project includes a local MCP server that lets an AI host discover
-badminton courts and inspect bookings through the existing REST API.
+**The task:** implement at least one AI-powered workflow using the Model
+Context Protocol (MCP).
 
-The MCP server is a thin adapter in `mcp/server.mjs`. It exposes four
-read-only intent tools: `search_courts`, `get_court_details`,
-`list_visible_bookings`, and `get_booking_details`. These call the existing
-`GET /v1/courts`, `GET /v1/courts/{courtId}`, `GET /v1/bookings`, and
-`GET /v1/bookings/{bookingId}` operations. The MCP server does not connect
-directly to PostgreSQL or duplicate the API's authorization and ownership
-rules.
+**What we built:** an MCP server, [`mcp/server.mjs`](mcp/server.mjs). It
+lets an AI assistant find courts, read the student's bookings and book a
+court for them. The assistant can be VS Code Copilot in agent mode, Claude
+Code, or any other MCP host. Every action goes through our existing REST
+API with the student's own access token, so the API keeps enforcing the
+same rules it enforces for the web and mobile clients.
 
-The API continues to enforce the `courts:read` and `bookings:read` scopes.
-Booking visibility is derived from the authenticated token; the MCP tools do
-not accept an `ownerId`. All four tools are read-only, so the agent cannot
-create or cancel bookings or retire courts.
+### The implemented workflow
 
-For setup and demonstration instructions, see [`mcp/README.md`](mcp/README.md)
-and [`docs/week14-mcp-implementation.md`](docs/week14-mcp-implementation.md).
+A student asks the assistant in plain language, for example:
+
+> Find an available court at UGM Sports Hall for tomorrow 19:00–20:00 and book it for me.
+
+1. **Discover.** The host asks the MCP server for its tools (`tools/list`)
+   and reads their descriptions and input schemas.
+2. **Search.** The model calls `search_courts` with
+   `query: "UGM Sports Hall"` and `availableOnly: true`. The server calls
+   `GET /v1/courts?status=active` and follows `nextCursor` across pages.
+   It returns only courts that are active and available, so a match on
+   page 3 is still found.
+3. **Confirm.** The model shows the court and the time to the student and
+   waits for a yes. The `book_court` description makes explicit
+   confirmation a precondition. This is an instruction to the model, not a
+   server-side gate; see [what is not built](#what-is-not-built).
+4. **Book.** The model calls `book_court` with the `courtId`, the start and
+   end times (RFC 3339 with offset, for example
+   `2026-12-10T19:00:00+07:00`) and a new UUID v4 `idempotencyKey`. The
+   server sends `POST /v1/bookings` with that key in the `Idempotency-Key`
+   header. The API checks the `bookings:write` scope, the court's status
+   and overlapping bookings. It takes the owner from the token's `sub`,
+   never from an argument.
+5. **Recover.** If the slot is taken, the tool returns
+   `court-slot-unavailable` with `retryable: false` and a suggestion to call
+   `search_courts`, and the model offers another court. If the network
+   fails, it returns `retryable: true` and says to retry with the same
+   `idempotencyKey`. A retry then returns the original booking instead of
+   creating a second one.
+6. **Check.** `list_visible_bookings` and `get_booking_details` show the
+   new booking. Only the caller's own bookings are visible.
+
+```mermaid
+sequenceDiagram
+    actor S as Student
+    participant H as AI host (Copilot / Claude Code)
+    participant M as MCP server (mcp/server.mjs)
+    participant A as Booking API (/v1)
+    Note over M: mcp/.env holds a Keycloak access token from `npm run token`
+    S->>H: "Book an available court at UGM Sports Hall tomorrow 19:00"
+    H->>M: tools/call search_courts {query, availableOnly: true}
+    M->>A: GET /v1/courts?status=active (Bearer token), page by page
+    A-->>M: courts
+    M-->>H: matching, bookable courts
+    H->>S: "Court 3, 19:00–20:00. Shall I book it?"
+    S->>H: "Yes"
+    H->>M: tools/call book_court {courtId, startTime, endTime, idempotencyKey}
+    M->>A: POST /v1/bookings + Idempotency-Key + Bearer token
+    A-->>M: 201 booking, or a 409 problem document
+    M-->>H: the booking, or {error, message, retryable, suggestion}
+    H->>S: "Booked."
+```
+
+### MCP integration
+
+**Architecture.** The host starts `node mcp/server.mjs` and talks to it
+over stdio with JSON-RPC. The server is built on the MCP TypeScript SDK v2
+(`@modelcontextprotocol/server` 2.4.0), with `zod` input schemas. The root
+[`.mcp.json`](.mcp.json) registers it, and both VS Code Copilot and Claude
+Code read that file.
+
+**Adapter only.** The server reaches the service only over HTTP with a
+bearer token. It does not import from `service/`, open a database
+connection or apply permission rules of its own. Authentication (401),
+scopes (403) and ownership (404) are all still decided by the API.
+
+**Tools.**
+
+| Tool | REST operation | Scope | Kind |
+|---|---|---|---|
+| `search_courts` | `GET /v1/courts` | `courts:read` | Read-only |
+| `get_court_details` | `GET /v1/courts/{courtId}` | `courts:read` | Read-only |
+| `list_visible_bookings` | `GET /v1/bookings` | `bookings:read` | Read-only |
+| `get_booking_details` | `GET /v1/bookings/{bookingId}` | `bookings:read` | Read-only |
+| `book_court` | `POST /v1/bookings` | `bookings:write` | Write; idempotent per `idempotencyKey` |
+
+Each tool carries MCP annotations (`readOnlyHint`, `destructiveHint`,
+`idempotentHint`). `book_court`'s description covers the Meeting 13 slide-3
+checklist: preconditions, side effects, units, reversibility and retry
+semantics. No tool takes an `ownerId`.
+
+**Token.** `npm run token` (`mcp/get-token.mjs`) runs the `test-cli`
+password grant against the local Keycloak. It writes the access token into
+`mcp/.env`, which git ignores. The server re-reads that file on every tool
+call, so an expired token is replaced without restarting the host.
+
+**Errors.** Every failure reaches the model in the shape slide 55 asks for.
+The `error` code is the slug from the API's RFC 9457 problem `type`:
+
+```json
+{
+  "error": "court-slot-unavailable",
+  "message": "That court is already booked for an overlapping time slot",
+  "retryable": false,
+  "retryAfter": null,
+  "suggestion": "Do not retry this booking. Call search_courts with availableOnly=true to offer the user another court, or ask the user for a different time. A new booking needs a new idempotencyKey.",
+  "httpStatus": 409,
+  "conflictingBookingId": "bkg_51Fa93cD"
+}
+```
+
+**Tests.** `cd mcp && npm test` runs 18 tests from
+[`mcp/test/server.test.mjs`](mcp/test/server.test.mjs). They start the
+server over stdio against a fake API and cover the tool list and
+annotations, multi-page search, booking with a retry on the same key, every
+error code, the token refresh and a clean stdout. CI runs them in
+`.github/workflows/mcp.yml`.
+
+More detail is in [`mcp/README.md`](mcp/README.md) and
+[`docs/week14-mcp-implementation.md`](docs/week14-mcp-implementation.md).
+
+### What is not built
+
+This covers steps 1–4 of the Meeting 13 agent design. Steps 5–9 are not
+built, so we don't claim them:
+
+- **Delegation.** The assistant uses the student's own Keycloak token. It
+  is not a delegated token with an `act` claim.
+- **Caps.** There are no server-side caps on what the assistant may do, such
+  as bookings per day.
+- **Confirmation gate.** Confirmation before booking is an instruction in
+  the tool description. The server does not enforce it.
+- **Audit and revocation.** There is no append-only audit log and no
+  revocation check.
+- **A2A.** There is no agent-to-agent endpoint.
+- **Rate limiting.** The API has none, so the server's handling of `429`
+  is tested only against the fake API.
 
 ### Before the live demo
 
 - **Token.** Run `npm run token` in `mcp/` to put a fresh token in
-  `mcp/.env`. Tokens last 5 minutes. The server re-reads the file on every
-  call, so after a 401 you only need to run the command again. There is no
-  need to restart VS Code.
+  `mcp/.env`. It requests `bookings:read` and `bookings:write`. Tokens last
+  5 minutes. The server re-reads the file on every call, so after a 401 you
+  only need to run the command again. There is no need to restart VS Code.
 - **Keycloak.** If `npm run token` fails with `invalid_scope` for
   `bookings:read`, the local Keycloak volume probably holds an old copy of
   the realm. The reset command is under Troubleshooting in `mcp/README.md`.

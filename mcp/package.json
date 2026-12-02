@@ -1,12 +1,13 @@
 {
   "name": "badminton-booking-mcp",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
-  "description": "Read-only MCP tools for the Badminton Court Booking API",
+  "description": "MCP tools for the Badminton Court Booking API: four read tools and one booking tool",
   "type": "module",
   "scripts": {
     "start": "node server.mjs",
-    "token": "node get-token.mjs"
+    "token": "node get-token.mjs",
+    "test": "node --test test/server.test.mjs"
   },
   "engines": {
     "node": ">=20.12"

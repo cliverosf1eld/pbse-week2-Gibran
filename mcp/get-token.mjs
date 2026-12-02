@@ -31,7 +31,9 @@ async function main() {
         grant_type: "password",
         username,
         password,
-        scope: "openid bookings:read"
+        // courts:read is a default scope on test-cli; these two are optional
+        // and must be asked for. bookings:write is what book_court needs.
+        scope: "openid bookings:read bookings:write"
       })
     }
   );

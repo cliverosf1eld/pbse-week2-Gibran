@@ -7,15 +7,26 @@ import { fileURLToPath } from "node:url";
 import { parseEnv } from "node:util";
 
 const SERVER_NAME = "badminton-booking";
-const SERVER_VERSION = "1.0.0";
+const SERVER_VERSION = "1.1.0";
 const DEFAULT_API_BASE_URL = "http://localhost:3000/v1";
 const REQUEST_TIMEOUT_MS = 12_000;
 // search_courts reads at most this many API pages per call when it filters.
 const MAX_FILTER_PAGES = 10;
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const ENV_PATH = path.join(__dirname, ".env");
+// Argument formats copied from openapi.yaml, so a malformed argument is refused
+// before any HTTP call. They check shape only: every booking rule (availability,
+// overlaps, ownership, scopes) stays in the API.
+const COURT_ID = /^crt_[A-Za-z0-9]{3,}$/;
+const BOOKING_ID = /^bkg_[A-Za-z0-9]{3,}$/;
+const RFC3339 = /^\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(\.\d+)?([Zz]|[+-]\d{2}:\d{2})$/;
+const UUID_V4 = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$/;
 
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+// BOOKING_ENV_FILE lets the tests point the server at a throwaway file.
+const ENV_PATH = process.env.BOOKING_ENV_FILE || path.join(__dirname, ".env");
+
+// Re-read on every call, so `npm run token` can replace an expired token
+// without restarting the MCP host.
 function getConfig() {
   let fileEnv = {};
 
@@ -42,13 +53,30 @@ function getConfig() {
   };
 }
 
-class ApiError extends Error {
-  constructor({ message, status = null, retryable = false, nextStep }) {
+const TOKEN_FIX =
+  "Ask the user to run `npm run token` in the mcp/ folder, which writes a fresh token into mcp/.env, then retry this call once.";
+
+// A failed call, in the shape the Meeting 13 slides ask for (slide 55): a
+// stable error code, a human-readable message, whether a retry can help, and a
+// suggestion for the next step.
+class ToolError extends Error {
+  constructor({
+    code,
+    message,
+    status = null,
+    retryable = false,
+    retryAfter = null,
+    suggestion,
+    details = {}
+  }) {
     super(message);
-    this.name = "ApiError";
+    this.name = "ToolError";
+    this.code = code;
     this.status = status;
     this.retryable = retryable;
-    this.nextStep = nextStep;
+    this.retryAfter = retryAfter;
+    this.suggestion = suggestion;
+    this.details = details;
   }
 }
 
@@ -64,82 +92,126 @@ function makeUrl(apiBaseUrl, path, query = {}) {
   return url;
 }
 
-async function apiGet(path, query = {}) {
+// The API's RFC 9457 problem documents name the error in `type`, for example
+// https://api.example.com/problems/insufficient-scope -> "insufficient-scope".
+function problemCode(problem, status) {
+  const slug =
+    typeof problem?.type === "string"
+      ? problem.type.split("/").filter(Boolean).pop()
+      : null;
+
+  if (slug && slug !== "about:blank") return slug;
+  if (status === 429) return "rate-limited";
+  if (status >= 500) return "server-error";
+  return `http-${status}`;
+}
+
+// Retry-After is either a number of seconds or an HTTP date. Always seconds here.
+function parseRetryAfter(header) {
+  if (!header) return null;
+  if (/^\d+$/.test(header.trim())) return Number(header.trim());
+
+  const at = Date.parse(header);
+  return Number.isNaN(at) ? null : Math.max(0, Math.ceil((at - Date.now()) / 1000));
+}
+
+function errorFromResponse(response, problem) {
+  const status = response.status;
+  const code = problemCode(problem, status);
+  const message = problem?.detail || problem?.title || `The API answered HTTP ${status}.`;
+
+  const details = {};
+  if (Array.isArray(problem?.requiredScopes)) details.requiredScopes = problem.requiredScopes;
+  if (Array.isArray(problem?.["invalid-params"])) details.invalidParams = problem["invalid-params"];
+  if (problem?.conflictingBookingId) details.conflictingBookingId = problem.conflictingBookingId;
+
+  let retryable = false;
+  let retryAfter = null;
+  let suggestion = "Do not repeat the same call unchanged. Tell the user what the API said.";
+
+  if (status === 401) {
+    suggestion = TOKEN_FIX;
+  } else if (status === 403) {
+    const scopes = details.requiredScopes?.join(", ") || "the required scope";
+    suggestion = `The token lacks ${scopes}, so retrying with the same token will not help. Ask the user to run \`npm run token\` in mcp/ (it requests bookings:read and bookings:write), then retry once.`;
+  } else if (status === 404) {
+    suggestion =
+      "Use an identifier copied exactly from search_courts or list_visible_bookings. Do not guess another ID.";
+  } else if (code === "court-slot-unavailable") {
+    suggestion =
+      "Do not retry this booking. Call search_courts with availableOnly=true to offer the user another court, or ask the user for a different time. A new booking needs a new idempotencyKey.";
+  } else if (code === "idempotency-key-reuse") {
+    suggestion =
+      "This idempotencyKey was already used for a different booking. For a retry of the same booking, send exactly the same courtId, startTime and endTime. For a new booking, generate a new UUID v4 key.";
+  } else if (status === 400 || status === 422) {
+    suggestion = details.invalidParams
+      ? "Correct the arguments named in invalidParams and call again. If the courtId is wrong, call search_courts to get a valid one."
+      : "Correct the arguments and call again. Do not repeat the same request unchanged.";
+  } else if (status === 429) {
+    retryable = true;
+    retryAfter = parseRetryAfter(response.headers.get("Retry-After"));
+    suggestion =
+      retryAfter !== null
+        ? `The API rate limit was reached. Wait ${retryAfter} seconds, then retry the same call once.`
+        : "The API rate limit was reached. Wait before retrying the same call once. Do not retry in a tight loop.";
+  } else if (status >= 500) {
+    retryable = true;
+    retryAfter = parseRetryAfter(response.headers.get("Retry-After"));
+    suggestion =
+      "The API reported a temporary failure. Wait briefly, then retry the same call once. If it fails again, tell the user instead of looping.";
+  }
+
+  return new ToolError({ code, message, status, retryable, retryAfter, suggestion, details });
+}
+
+async function apiRequest(method, path, { query, body, headers = {} } = {}) {
   const { apiBaseUrl, accessToken } = getConfig();
 
   if (!accessToken) {
-    throw new ApiError({
+    throw new ToolError({
+      code: "missing-token",
       message: "BOOKING_ACCESS_TOKEN is not set in mcp/.env.",
-      retryable: false,
-      nextStep:
-        "Copy mcp/.env.example to mcp/.env, fill in KEYCLOAK_USERNAME and KEYCLOAK_PASSWORD, run npm run token in mcp/, then retry once. The server re-reads mcp/.env on every call, so the MCP host does not need a restart. Never commit mcp/.env."
+      suggestion:
+        "Ask the user to copy mcp/.env.example to mcp/.env, fill in KEYCLOAK_USERNAME and KEYCLOAK_PASSWORD, and run `npm run token` in mcp/. Then retry this call once. The server re-reads mcp/.env on every call, so the MCP host does not need a restart."
     });
   }
 
   let response;
   try {
     response = await fetch(makeUrl(apiBaseUrl, path, query), {
-      method: "GET",
+      method,
       headers: {
         Accept: "application/json",
-        Authorization: `Bearer ${accessToken}`
+        Authorization: `Bearer ${accessToken}`,
+        ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
+        ...headers
       },
+      body: body !== undefined ? JSON.stringify(body) : undefined,
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS)
     });
   } catch (error) {
     const timedOut = error?.name === "TimeoutError" || error?.name === "AbortError";
-    throw new ApiError({
+    throw new ToolError({
+      code: timedOut ? "api-timeout" : "api-unreachable",
       message: timedOut
         ? `The booking API did not respond within ${REQUEST_TIMEOUT_MS / 1000} seconds.`
         : `Could not reach the booking API: ${error?.message || "network error"}`,
       retryable: true,
-      nextStep:
-        "Check that the API is running and that BOOKING_API_BASE_URL in mcp/.env points to its /v1 base URL. Retry once after the service is reachable."
+      suggestion:
+        "Check that the API is running and that BOOKING_API_BASE_URL in mcp/.env points to its /v1 base URL, then retry this call once."
     });
   }
 
-  const body = await response.json().catch(() => null);
+  const payload = await response.json().catch(() => null);
 
   if (!response.ok) {
-    const status = response.status;
-    const detail = body?.detail || body?.title || `HTTP ${status}`;
-    const requiredScopes = Array.isArray(body?.requiredScopes)
-      ? body.requiredScopes
-      : [];
-
-    let retryable = false;
-    let nextStep = "Check the request and the API response before continuing.";
-
-    if (status === 401) {
-      nextStep =
-        "Run npm run token in mcp/, then retry once.";
-    } else if (status === 403) {
-      nextStep = requiredScopes.length
-        ? `This token lacks ${requiredScopes.join(", ")}. Obtain a token with the required scope; retrying with the same token will not help.`
-        : "This token lacks the permission required by the API. Obtain a correctly scoped token; retrying with the same token will not help.";
-    } else if (status === 404) {
-      nextStep =
-        "Check the exact identifier returned by the corresponding list tool. For bookings, the API intentionally uses the same 404 response for a missing booking and one the caller is not allowed to read.";
-    } else if (status === 429) {
-      retryable = true;
-      const retryAfter = response.headers.get("Retry-After");
-      nextStep = retryAfter
-        ? `The API rate limit was reached. Wait ${retryAfter} before retrying. Do not retry in a tight loop.`
-        : "The API rate limit was reached. Wait before retrying; do not retry in a tight loop.";
-    } else if (status >= 500) {
-      retryable = true;
-      nextStep =
-        "The server reported a temporary failure. Wait briefly, then retry once. If it continues, report the request failure rather than guessing or looping.";
-    } else if (status === 400 || status === 422) {
-      nextStep =
-        "The API rejected the request parameters. Correct the inputs based on the response; do not repeat the same request unchanged.";
-    }
-
-    throw new ApiError({ message: detail, status, retryable, nextStep });
+    throw errorFromResponse(response, payload);
   }
 
-  return body;
+  return payload;
 }
+
+const apiGet = (path, query) => apiRequest("GET", path, { query });
 
 function success(data) {
   return {
@@ -147,22 +219,30 @@ function success(data) {
   };
 }
 
-function failure(error) {
+// hints.notFound replaces the generic 404 suggestion with one that names the
+// tool to call instead. hints.retry is added to the suggestion of any
+// retryable error.
+function failure(error, hints = {}) {
+  const known = error instanceof ToolError;
+
+  let suggestion = known
+    ? error.suggestion
+    : "Do not repeat the same call automatically. Check the MCP server configuration and its stderr log.";
+  if (known && error.status === 404 && hints.notFound) suggestion = hints.notFound;
+  if (known && error.retryable && hints.retry) suggestion = `${suggestion} ${hints.retry}`;
+
   const result = {
-    error: error?.message || "Unexpected MCP server error",
-    retryable: error instanceof ApiError ? error.retryable : false,
-    nextStep:
-      error instanceof ApiError
-        ? error.nextStep
-        : "Do not repeat the same call automatically. Check the MCP server configuration and logs."
+    error: known ? error.code : "internal-error",
+    message: error?.message || "Unexpected MCP server error",
+    retryable: known ? error.retryable : false,
+    retryAfter: known ? error.retryAfter : null,
+    suggestion,
+    ...(known && error.status !== null ? { httpStatus: error.status } : {}),
+    ...(known ? error.details : {})
   };
 
-  if (error instanceof ApiError && error.status !== null) {
-    result.httpStatus = error.status;
-  }
-
   // Stdio reserves stdout for MCP protocol messages. Diagnostics go to stderr.
-  console.error(`[${SERVER_NAME}] ${result.error}`);
+  console.error(`[${SERVER_NAME}] ${result.error}: ${result.message}`);
 
   return {
     isError: true,
@@ -170,11 +250,11 @@ function failure(error) {
   };
 }
 
-async function runTool(work) {
+async function runTool(work, hints) {
   try {
     return success(await work());
   } catch (error) {
-    return failure(error);
+    return failure(error, hints);
   }
 }
 
@@ -281,12 +361,15 @@ function createServer() {
       description:
         "Read-only lookup of one badminton court. Calls GET /v1/courts/{courtId}. The courtId must be copied exactly from search_courts. A 404 means the court was not found; do not guess alternative IDs.",
       inputSchema: z.object({
-        courtId: z.string().regex(/^crt_[A-Za-z0-9]{3,}$/)
+        courtId: z.string().regex(COURT_ID)
           .describe("Exact court ID returned by search_courts, for example crt_51Fa93cD.")
       }),
       annotations: readOnlyAnnotations
     },
-    async ({ courtId }) => runTool(() => apiGet(`courts/${encodeURIComponent(courtId)}`))
+    async ({ courtId }) =>
+      runTool(() => apiGet(`courts/${encodeURIComponent(courtId)}`), {
+        notFound: "No court has that ID. Call search_courts and use a courtId exactly as it returns it. Do not guess another ID."
+      })
   );
 
   server.registerTool(
@@ -321,14 +404,68 @@ function createServer() {
     {
       title: "Get booking details",
       description:
-        "Read-only lookup of one booking. Calls GET /v1/bookings/{bookingId}. The bookingId must come from list_visible_bookings or another trusted project response. The API intentionally returns the same 404 for a booking that does not exist and one the caller is not allowed to read; do not infer which case occurred.",
+        "Read-only lookup of one booking. Calls GET /v1/bookings/{bookingId}. The bookingId must come from list_visible_bookings or book_court. The API intentionally returns the same 404 for a booking that does not exist and one the caller is not allowed to read; do not infer which case occurred.",
       inputSchema: z.object({
-        bookingId: z.string().regex(/^bkg_[A-Za-z0-9]{3,}$/)
-          .describe("Exact booking ID returned by list_visible_bookings. It starts with bkg_; copy it unchanged.")
+        bookingId: z.string().regex(BOOKING_ID)
+          .describe("Exact booking ID returned by list_visible_bookings or book_court. It starts with bkg_; copy it unchanged.")
       }),
       annotations: readOnlyAnnotations
     },
-    async ({ bookingId }) => runTool(() => apiGet(`bookings/${encodeURIComponent(bookingId)}`))
+    async ({ bookingId }) =>
+      runTool(() => apiGet(`bookings/${encodeURIComponent(bookingId)}`), {
+        notFound: "Call list_visible_bookings and use a bookingId exactly as it returns it. The API gives the same 404 for a booking that does not exist and one this user may not see, so do not tell the user which it was."
+      })
+  );
+
+  server.registerTool(
+    "book_court",
+    {
+      title: "Book a badminton court",
+      description: [
+        "Creates one confirmed booking of a badminton court for the signed-in user. Calls POST /v1/bookings.",
+        "PRECONDITIONS: the user has explicitly confirmed the court, the date, the start time and the end time in this conversation; courtId comes from search_courts or get_court_details; the court is active and isAvailable; the token carries bookings:write.",
+        "SIDE EFFECTS: reserves that court for that time slot under the user's own account. The owner is taken from the token by the API, never from an argument.",
+        "UNITS: startTime and endTime are RFC 3339 date-times with an explicit offset, for example 2026-12-10T19:00:00+07:00. UGM is in WIB (+07:00), so use +07:00 when the user gives a local time without a zone. endTime must be after startTime.",
+        "REVERSIBILITY: the booking can be cancelled later in the web app. This MCP server has no cancel tool.",
+        "RETRIES: generate one new UUID v4 idempotencyKey when the user confirms, and reuse that exact key with the same courtId, startTime and endTime for every retry of that booking, including after a timeout. The API then returns the original booking instead of creating a second one. Use a new key only for a different booking.",
+        "ERRORS: 409 court-slot-unavailable means the court is retired, unavailable or already booked at an overlapping time. Do not retry it; call search_courts instead."
+      ].join(" "),
+      inputSchema: z.object({
+        courtId: z.string().regex(COURT_ID)
+          .describe("Exact court ID returned by search_courts or get_court_details, for example crt_51Fa93cD."),
+        startTime: z.string().regex(RFC3339)
+          .describe("Start of the booking as an RFC 3339 date-time with offset, for example 2026-12-10T19:00:00+07:00."),
+        endTime: z.string().regex(RFC3339)
+          .describe("End of the booking as an RFC 3339 date-time with offset; must be after startTime."),
+        idempotencyKey: z.string().regex(UUID_V4)
+          .describe("A version-4 UUID, for example 0f7c1b9e-3d21-4a6f-9c05-8e2b7d41a9f0. Generate it once when the user confirms this booking and reuse it unchanged on every retry.")
+      }),
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false
+      }
+    },
+    async ({ courtId, startTime, endTime, idempotencyKey }) =>
+      runTool(
+        async () => {
+          const booking = await apiRequest("POST", "bookings", {
+            body: { courtId, startTime, endTime },
+            headers: { "Idempotency-Key": idempotencyKey }
+          });
+
+          return {
+            booking,
+            idempotencyKey,
+            note: "The booking is confirmed. Calling book_court again with this idempotencyKey and the same arguments returns this same booking rather than a new one. To cancel it, the user uses the web app; this server has no cancel tool."
+          };
+        },
+        {
+          notFound: "Call search_courts and use a courtId exactly as it returns it.",
+          retry: "Reuse the same idempotencyKey and the same arguments: if the first attempt did create the booking, the API returns that booking instead of creating a second one."
+        }
+      )
   );
 
   return server;
