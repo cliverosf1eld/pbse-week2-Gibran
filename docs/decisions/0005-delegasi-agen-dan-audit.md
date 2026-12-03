@@ -107,8 +107,9 @@ and only `POST /v1/delegations` answers `503`.
 ## Consequences
 
 - **The agent never holds the student's token.** `npm run token` in `mcp/`
-  can exchange the student's token and store only the delegated one. That
-  client change is the second phase of this work.
+  exchanges the student's token and stores only the delegated one
+  (`mcp/get-token.mjs`). The A2A agent (`mcp/a2a-server.mjs`) goes further:
+  it refuses any token without an `act` claim.
 - **Delegated tokens can live for hours.** The 5-minute Keycloak lifetime no
   longer interrupts a demo.
 - **A database read per agent request.** This is the price of immediate

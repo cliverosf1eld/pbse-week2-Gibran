@@ -1,13 +1,14 @@
 {
   "name": "badminton-booking-mcp",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "private": true,
-  "description": "MCP tools for the Badminton Court Booking API: four read tools and one booking tool",
+  "description": "MCP server and A2A agent for the Badminton Court Booking API, acting under a delegated token",
   "type": "module",
   "scripts": {
     "start": "node server.mjs",
     "token": "node get-token.mjs",
-    "test": "node --test test/server.test.mjs"
+    "a2a": "node a2a-server.mjs",
+    "test": "node --test test/server.test.mjs test/get-token.test.mjs test/a2a.test.mjs"
   },
   "engines": {
     "node": ">=20.12"

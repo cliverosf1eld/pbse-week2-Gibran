@@ -15,7 +15,7 @@ This repository contains the codebase and deliverables developed during Week 2 o
 * Deploying: docs/deployment.md, and [Deployment](#deployment) below
 * Run the mock: cd spec && npm install && npm run mock
 * **Running it locally:** [Running the application](#running-the-application)
-* **AI-powered workflow (Week 14):** an MCP server lets an AI assistant search courts, read the student's bookings and book a court through the API. See [Week 14 — AI booking assistant over MCP](#week-14--ai-booking-assistant-over-mcp)
+* **AI-powered workflow (Week 14):** an AI assistant (over MCP) and an A2A agent search, book and cancel courts for a student under a delegated token, never the student's own. The API caps what they may do, the student approves cancellations on the Agent access page, and everything is audited. See [Week 14 — AI booking assistant over MCP](#week-14--ai-booking-assistant-over-mcp)
 
 ---
 
@@ -47,9 +47,9 @@ pbse-week2-Gibran/
 │   ├── src/              # routes, schemas, store, representations, auth
 │   ├── api/index.js      # Vercel serverless entry point
 │   ├── db/               # schema.sql, seed.sql, apply.js
-│   └── tests/            # authz, cors and conditional suites
+│   └── tests/            # authz, cors, conditional and delegation suites
 ├── infra/                # Keycloak (docker compose + realm export)
-├── mcp/                  # Week 14 MCP server: AI tools over the API, with tests
+├── mcp/                  # Week 14: MCP server, A2A agent, token exchange, tests
 ├── spec/                 # Contract tooling: Redocly lint/docs, Prism mock
 ├── tests/contract/       # Schemathesis contract suite run in CI
 ├── docs/                 # Deployment guide, ADRs, A.9 runbook, checklists
@@ -96,6 +96,13 @@ OIDC_JWKS_URI=http://localhost:8080/realms/badminton-booking/protocol/openid-con
 OIDC_AUDIENCE=badminton-api
 ```
 
+and `DELEGATION_SECRET`, which signs the tokens AI agents hold (any random
+string of 32 characters or more):
+
+```bash
+node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))"
+```
+
 `curl http://localhost:3000/health` should answer `200`.
 
 ### 3. The web client on port 5173
@@ -108,15 +115,17 @@ npm run dev
 ```
 
 Open http://localhost:5173 and sign in as `student-a` with the password
-`password`.
+`password`. **Agent access** in the menu is where the student sees the AI
+agents acting for them, approves their cancellations and withdraws their
+access.
 
-### 4. The MCP server and an AI assistant
+### 4. The MCP server, the A2A agent and an AI assistant
 
 ```bash
 cd mcp
 npm ci
 cp .env.example .env  # set KEYCLOAK_USERNAME=student-a and KEYCLOAK_PASSWORD=password
-npm run token         # fetches an access token from Keycloak into mcp/.env
+npm run token         # grants the agent a delegated token and writes only that to mcp/.env
 ```
 
 Open the repository root in VS Code, open Copilot Chat in **Agent** mode and
@@ -125,16 +134,22 @@ registers. Claude Code picks up the same `.mcp.json` when started in the
 repository root. To call the tools by hand without an AI assistant, run
 `npx @modelcontextprotocol/inspector node mcp/server.mjs`.
 
-Tokens last 5 minutes. When a tool reports `unauthenticated`, run
-`npm run token` again. The server re-reads `mcp/.env` on every call, so
-nothing needs restarting.
+`npm run token` signs the student in, exchanges their token for a delegated
+one for the agent (`POST /v1/delegations`), and stores only the delegated
+token. It lasts 8 hours by default. Running the command again revokes the
+old delegation and grants a new one. The server re-reads `mcp/.env` on
+every call, so nothing needs restarting.
+
+To offer the same skills to other AI agents, start the A2A agent with
+`npm run a2a` (port 4100). Its Agent Card is at
+http://localhost:4100/.well-known/agent-card.json.
 
 ### 5. Tests
 
 | Part | Command | Needs |
 |---|---|---|
-| MCP server | `cd mcp && npm test` | Nothing: it runs against a fake API |
-| API | `cd service && npm test` | A throwaway Postgres in `DATABASE_URL` (never the deployed one) |
+| MCP server, token exchange, A2A agent | `cd mcp && npm test` | Nothing: they run against a fake API |
+| API, including the agent delegation suite | `cd service && npm test` | A throwaway Postgres in `DATABASE_URL` (never the deployed one) |
 | Web client | `cd web && npm test` | Nothing |
 | Contract | `cd service && npm run test:contract` | A running API, a token in `TOKEN`, and Schemathesis |
 
@@ -546,12 +561,22 @@ authorise on scopes rather than roles, is in
 **The task:** implement at least one AI-powered workflow using the Model
 Context Protocol (MCP).
 
-**What we built:** an MCP server, [`mcp/server.mjs`](mcp/server.mjs). It
-lets an AI assistant find courts, read the student's bookings and book a
-court for them. The assistant can be VS Code Copilot in agent mode, Claude
-Code, or any other MCP host. Every action goes through our existing REST
-API with the student's own access token, so the API keeps enforcing the
-same rules it enforces for the web and mobile clients.
+**What we built:** an AI booking assistant that acts for a student without
+ever holding the student's own credentials.
+
+- **An MCP server,** [`mcp/server.mjs`](mcp/server.mjs), with nine tools. It
+  lets an AI assistant (VS Code Copilot in agent mode, Claude Code, or any
+  other MCP host) find courts, book them, ask to cancel them, and report what
+  it has done.
+- **An A2A agent,** [`mcp/a2a-server.mjs`](mcp/a2a-server.mjs), which offers
+  the same booking skills to other AI agents over the Agent2Agent protocol.
+- **A delegated token, not the student's own.** Both act under a token the
+  student granted the agent. The API enforces the agent's scopes and caps on
+  every call, makes it wait for the student's approval before anything
+  irreversible, records everything in an append-only audit log, and stops it
+  on its next request once the student withdraws access.
+- **The Agent access page.** The student manages all of this on that page in
+  the web app (`/agents`).
 
 ### The implemented workflow
 
@@ -559,32 +584,48 @@ A student asks the assistant in plain language, for example:
 
 > Find an available court at UGM Sports Hall for tomorrow 19:00–20:00 and book it for me.
 
+0. **Grant.** The student runs `npm run token` in `mcp/`. It signs them in
+   with Keycloak and exchanges their token at `POST /v1/delegations` for a
+   **delegated token**. In that token, `sub` is the student, `act.sub` is
+   `agent:badminton-mcp`, and the scopes are limited. Caps go with it: by
+   default 2 bookings a day, between 08:00 and 22:00 WIB, for 8 hours. Only
+   the delegated token is written to `mcp/.env`; the student's own token is
+   never stored.
 1. **Discover.** The host asks the MCP server for its tools (`tools/list`)
-   and reads their descriptions and input schemas.
+   and reads their descriptions, input schemas and annotations.
 2. **Search.** The model calls `search_courts` with
    `query: "UGM Sports Hall"` and `availableOnly: true`. The server calls
    `GET /v1/courts?status=active` and follows `nextCursor` across pages.
-   It returns only courts that are active and available, so a match on
-   page 3 is still found.
-3. **Confirm.** The model shows the court and the time to the student and
-   waits for a yes. The `book_court` description makes explicit
-   confirmation a precondition. This is an instruction to the model, not a
-   server-side gate; see [what is not built](#what-is-not-built).
-4. **Book.** The model calls `book_court` with the `courtId`, the start and
-   end times (RFC 3339 with offset, for example
-   `2026-12-10T19:00:00+07:00`) and a new UUID v4 `idempotencyKey`. The
-   server sends `POST /v1/bookings` with that key in the `Idempotency-Key`
-   header. The API checks the `bookings:write` scope, the court's status
-   and overlapping bookings. It takes the owner from the token's `sub`,
-   never from an argument.
-5. **Recover.** If the slot is taken, the tool returns
-   `court-slot-unavailable` with `retryable: false` and a suggestion to call
-   `search_courts`, and the model offers another court. If the network
-   fails, it returns `retryable: true` and says to retry with the same
-   `idempotencyKey`. A retry then returns the original booking instead of
-   creating a second one.
-6. **Check.** `list_visible_bookings` and `get_booking_details` show the
-   new booking. Only the caller's own bookings are visible.
+3. **Confirm in the chat.** The model shows the court and the time and waits
+   for the student's yes. It can call `get_agent_permissions` to see its own
+   caps before it tries.
+4. **Book.** The model calls `book_court` with the `courtId`, the times (RFC
+   3339 with offset, for example `2026-12-10T19:00:00+07:00`) and a new UUID
+   v4 `idempotencyKey`.
+   - The server sends `POST /v1/bookings` with the delegated token and the
+     `Idempotency-Key` header.
+   - The API checks the scope and then the delegation's caps, with the
+     delegation row locked so a burst cannot slip past the daily cap. Then it
+     checks the court and overlapping bookings.
+   - The booking belongs to the student (`sub`). Its audit row, written in
+     the same transaction, names the agent as the actor.
+5. **Cancel, with the student's approval.** Cancelling cannot be undone, so
+   the agent cannot do it alone.
+   - `cancel_booking` gets `202` and a pending confirmation, and the booking
+     stays confirmed.
+   - The student opens **Agent access** in the web app, sees the booking and
+     the agent's reason, and approves or rejects it with their own sign-in.
+   - The agent learns the outcome with `get_confirmation`.
+6. **Recover.** Every refusal reaches the model as a structured error that
+   says whether retrying can help:
+   - a taken slot is `court-slot-unavailable`, with a suggestion to call
+     `search_courts`;
+   - a booking outside the caps is `delegation-cap-exceeded`, naming the cap;
+   - a network failure is retryable with the same `idempotencyKey`, so it
+     never books twice.
+7. **Oversee.** The Agent access page lists the activity, including what the
+   agent tried and was refused. **Withdraw access** revokes the delegation,
+   and the agent's very next request is refused with `401`.
 
 ```mermaid
 sequenceDiagram
@@ -592,19 +633,28 @@ sequenceDiagram
     participant H as AI host (Copilot / Claude Code)
     participant M as MCP server (mcp/server.mjs)
     participant A as Booking API (/v1)
-    Note over M: mcp/.env holds a Keycloak access token from `npm run token`
+    participant W as Web app (Agent access)
+    S->>A: npm run token: own token → POST /v1/delegations
+    A-->>M: delegated token (sub=student, act.sub=agent) in mcp/.env
     S->>H: "Book an available court at UGM Sports Hall tomorrow 19:00"
-    H->>M: tools/call search_courts {query, availableOnly: true}
-    M->>A: GET /v1/courts?status=active (Bearer token), page by page
+    H->>M: search_courts {query, availableOnly: true}
+    M->>A: GET /v1/courts?status=active (delegated token)
     A-->>M: courts
-    M-->>H: matching, bookable courts
-    H->>S: "Court 3, 19:00–20:00. Shall I book it?"
+    H->>S: "Court 1, 19:00–20:00. Shall I book it?"
     S->>H: "Yes"
-    H->>M: tools/call book_court {courtId, startTime, endTime, idempotencyKey}
-    M->>A: POST /v1/bookings + Idempotency-Key + Bearer token
-    A-->>M: 201 booking, or a 409 problem document
-    M-->>H: the booking, or {error, message, retryable, suggestion}
-    H->>S: "Booked."
+    H->>M: book_court {courtId, startTime, endTime, idempotencyKey}
+    M->>A: POST /v1/bookings + Idempotency-Key
+    Note over A: scope, caps, court, overlap → booking + audit row (one transaction)
+    A-->>M: 201 booking (or a 403/409 problem)
+    S->>H: "Actually, cancel it"
+    H->>M: cancel_booking {bookingId, reason}
+    M->>A: GET booking (ETag) → POST …/cancellation + If-Match
+    A-->>M: 202 pending confirmation (nothing cancelled)
+    H->>S: "Please approve it on the Agent access page"
+    S->>W: Approve
+    W->>A: POST /v1/confirmations/{id}/approval (student's own token)
+    Note over A: cancellation + audit rows (one transaction)
+    H->>M: get_confirmation → approved
 ```
 
 ### MCP integration
@@ -615,86 +665,160 @@ over stdio with JSON-RPC. The server is built on the MCP TypeScript SDK v2
 [`.mcp.json`](.mcp.json) registers it, and both VS Code Copilot and Claude
 Code read that file.
 
-**Adapter only.** The server reaches the service only over HTTP with a
-bearer token. It does not import from `service/`, open a database
+**Adapter only.** The server reaches the service only over HTTP with the
+delegated bearer token. It does not import from `service/`, open a database
 connection or apply permission rules of its own. Authentication (401),
-scopes (403) and ownership (404) are all still decided by the API.
+scopes and caps (403), ownership (404) and the confirmation gate (202) are
+all decided by the API. The HTTP client and error mapping are shared with
+the A2A agent in [`mcp/lib/booking-api.mjs`](mcp/lib/booking-api.mjs).
 
 **Tools.**
 
-| Tool | REST operation | Scope | Kind |
-|---|---|---|---|
-| `search_courts` | `GET /v1/courts` | `courts:read` | Read-only |
-| `get_court_details` | `GET /v1/courts/{courtId}` | `courts:read` | Read-only |
-| `list_visible_bookings` | `GET /v1/bookings` | `bookings:read` | Read-only |
-| `get_booking_details` | `GET /v1/bookings/{bookingId}` | `bookings:read` | Read-only |
-| `book_court` | `POST /v1/bookings` | `bookings:write` | Write; idempotent per `idempotencyKey` |
+| Tool | REST operation | Kind |
+|---|---|---|
+| `search_courts` | `GET /v1/courts` (follows pages when filtering) | Read-only |
+| `get_court_details` | `GET /v1/courts/{courtId}` | Read-only |
+| `list_visible_bookings` | `GET /v1/bookings` | Read-only |
+| `get_booking_details` | `GET /v1/bookings/{bookingId}` | Read-only |
+| `book_court` | `POST /v1/bookings` | Write; idempotent per `idempotencyKey`; capped |
+| `cancel_booking` | `GET` then `POST /v1/bookings/{id}/cancellation` with `If-Match` | Write, destructive; waits for the student's approval |
+| `get_confirmation` | `GET /v1/confirmations/{id}` | Read-only |
+| `get_agent_permissions` | `GET /v1/delegations/{id}` (the agent's own delegation) | Read-only |
+| `list_agent_activity` | `GET /v1/audit-events` | Read-only |
 
-Each tool carries MCP annotations (`readOnlyHint`, `destructiveHint`,
-`idempotentHint`). `book_court`'s description covers the Meeting 13 slide-3
-checklist: preconditions, side effects, units, reversibility and retry
-semantics. No tool takes an `ownerId`.
+**Tool descriptions.** Each tool carries MCP annotations (`readOnlyHint`,
+`destructiveHint`, `idempotentHint`). The two write tools cover the Meeting
+13 slide-3 checklist: preconditions, limits, side effects, units,
+reversibility and retry semantics. No tool takes an `ownerId`.
 
-**Token.** `npm run token` (`mcp/get-token.mjs`) runs the `test-cli`
-password grant against the local Keycloak. It writes the access token into
-`mcp/.env`, which git ignores. The server re-reads that file on every tool
-call, so an expired token is replaced without restarting the host.
+**Token.** `npm run token` ([`mcp/get-token.mjs`](mcp/get-token.mjs)) does
+four things:
+
+1. Signs the student in.
+2. Revokes the agent's previous delegation.
+3. Exchanges the student's token for a new delegated one.
+4. Writes only the delegated token and its delegation id into the git-ignored
+   `mcp/.env`.
+
+The server re-reads that file on every tool call, so a new token takes effect
+without restarting the host.
 
 **Errors.** Every failure reaches the model in the shape slide 55 asks for.
 The `error` code is the slug from the API's RFC 9457 problem `type`:
 
 ```json
 {
-  "error": "court-slot-unavailable",
-  "message": "That court is already booked for an overlapping time slot",
+  "error": "delegation-cap-exceeded",
+  "message": "This agent may make at most 2 booking(s) per day (WIB) and has already made 2 today. …",
   "retryable": false,
   "retryAfter": null,
-  "suggestion": "Do not retry this booking. Call search_courts with availableOnly=true to offer the user another court, or ask the user for a different time. A new booking needs a new idempotencyKey.",
-  "httpStatus": 409,
-  "conflictingBookingId": "bkg_51Fa93cD"
+  "suggestion": "The user's delegation does not allow this, so retrying will not help. Tell the user which limit applies (see cap and limit), and that they can do it themselves in the web app or grant a delegation with a wider limit. Call get_agent_permissions to see all the limits.",
+  "httpStatus": 403,
+  "cap": "maxBookingsPerDay",
+  "limit": 2
 }
 ```
 
-**Tests.** `cd mcp && npm test` runs 18 tests from
-[`mcp/test/server.test.mjs`](mcp/test/server.test.mjs). They start the
-server over stdio against a fake API and cover the tool list and
-annotations, multi-page search, booking with a retry on the same key, every
-error code, the token refresh and a clean stdout. CI runs them in
-`.github/workflows/mcp.yml`.
+### Agent-to-agent (A2A)
 
-More detail is in [`mcp/README.md`](mcp/README.md) and
-[`docs/week14-mcp-implementation.md`](docs/week14-mcp-implementation.md).
+`npm run a2a` in `mcp/` starts the A2A agent on `http://localhost:4100`. It
+speaks A2A 1.0 over JSON-RPC:
 
-### What is not built
+- **Agent Card** at `GET /.well-known/agent-card.json`. It lists the
+  agent's `supportedInterfaces`, its skills and its security scheme.
+- **`SendMessage`** at `POST /a2a`. It starts a task and returns
+  `{"task": …}` with a `TASK_STATE_*` status, the result as an artifact, and
+  the history.
+- **`GetTask`**, which returns a task's current state. The A2A 0.3 names
+  `message/send` and `tasks/get` are accepted as well.
 
-This covers steps 1–4 of the Meeting 13 agent design. Steps 5–9 are not
-built, so we don't claim them:
+| Skill | What it does | Task ends in |
+|---|---|---|
+| `search-courts` | Finds courts, optionally only bookable ones | `TASK_STATE_COMPLETED` |
+| `book-court` | Books a slot; the same `messageId` never books twice | `COMPLETED`, or `REJECTED` outside the caps |
+| `list-bookings` | Lists the student's bookings | `COMPLETED` |
+| `cancel-booking` | Asks to cancel | `TASK_STATE_INPUT_REQUIRED` until the student decides, then `COMPLETED` or `REJECTED` |
 
-- **Delegation.** The assistant uses the student's own Keycloak token. It
-  is not a delegated token with an `act` claim.
-- **Caps.** There are no server-side caps on what the assistant may do, such
-  as bookings per day.
-- **Confirmation gate.** Confirmation before booking is an instruction in
-  the tool description. The server does not enforce it.
-- **Audit and revocation.** There is no append-only audit log and no
-  revocation check.
-- **A2A.** There is no agent-to-agent endpoint.
-- **Rate limiting.** The API has none, so the server's handling of `429`
-  is tested only against the fake API.
+A request is a message with a data part naming the skill:
+
+```json
+{
+  "jsonrpc": "2.0", "id": 1, "method": "SendMessage",
+  "params": { "message": {
+    "messageId": "6f1c…", "role": "ROLE_USER",
+    "parts": [{ "data": { "skill": "book-court", "courtId": "crt_51Fa93cD",
+                          "startTime": "2026-12-10T19:00:00+07:00",
+                          "endTime": "2026-12-10T20:00:00+07:00" },
+                "mediaType": "application/json" }] } }
+}
+```
+
+**Credentials.** The A2A agent holds no credential of its own. The calling
+agent must send a **delegated** token as its Bearer token; a user's own token
+is refused. The agent forwards that token to the API, so the delegation's
+scopes, caps, confirmation gate, audit log and revocation all apply exactly
+as they do for the MCP server. A revoked delegation leaves the task in
+`TASK_STATE_AUTH_REQUIRED`.
+
+### How this covers the Meeting 13 agent design
+
+| Step | What it asks for | Where it is |
+|---|---|---|
+| 1–2 | An MCP server exposing intent-shaped tools over the existing API | `mcp/server.mjs`, nine tools |
+| 3 | Tool descriptions stating preconditions, side effects, units, reversibility and retries | `book_court` and `cancel_booking` descriptions and annotations |
+| 4 | Structured, retry-aware errors | `mcp/lib/booking-api.mjs`: `error`, `message`, `retryable`, `retryAfter`, `suggestion` |
+| 5 | A delegated token with an `act` claim, not the user's own | `POST /v1/delegations`, `service/src/auth/delegation-token.js`, `mcp/get-token.mjs` |
+| 6 | Server-side caps | Bookings per day and a WIB window, checked in `POST /v1/bookings` (`service/src/auth/delegation.js`) |
+| 7 | A human-confirmation gate for irreversible actions | Cancellation by an agent answers `202`; the student approves on the Agent access page (`/v1/confirmations/{id}/approval`) |
+| 8 | An append-only audit log in the same transaction, and revocation on every request | `audit_log` with REVOKE and triggers (`service/db/schema.sql`, `src/store/transaction.js`); the delegation is reloaded on every request (`src/auth/authenticate.js`) |
+| 9 | An A2A agent: Agent Card and `SendMessage` returning a task | `mcp/a2a-server.mjs` |
+
+The design decisions are recorded in
+[`docs/decisions/0005-delegasi-agen-dan-audit.md`](docs/decisions/0005-delegasi-agen-dan-audit.md),
+and the operations in `openapi.yaml` (version 1.3.0, tag `Agents`).
+
+**Tests.**
+
+- **Service:** `cd service && npm test` runs 94 tests, 40 of them in
+  `tests/delegation/`. They cover the token exchange and its `act` claim, no
+  escalation, both caps, the gate, revocation, a transactional audit log and
+  that the log refuses edits.
+- **MCP and A2A:** `cd mcp && npm test` runs 42 tests: the MCP server over
+  stdio, the token exchange (the student's token is never written down) and
+  the A2A agent.
+- **CI:** both suites run in CI, alongside the Schemathesis contract suite
+  over every operation.
+
+### Limits of this implementation
+
+- **Rate limiting.** The API has none, so the adapters' `429` handling is
+  tested only against a fake API.
+- **Who signs the delegated token.** The service signs it (HS256, with
+  `DELEGATION_SECRET`), rather than Keycloak's token exchange. ADR 0005
+  explains why.
+- **Local test sign-in only.** `npm run token` signs in with the `test-cli`
+  password grant, which is for local coursework only.
+- **A2A tasks are kept in memory.** They are lost if the A2A agent restarts.
+  There is no streaming or push notification.
 
 ### Before the live demo
 
-- **Token.** Run `npm run token` in `mcp/` to put a fresh token in
-  `mcp/.env`. It requests `bookings:read` and `bookings:write`. Tokens last
-  5 minutes. The server re-reads the file on every call, so after a 401 you
-  only need to run the command again. There is no need to restart VS Code.
+- **Service.** Set `DELEGATION_SECRET` in `service/.env` (see
+  [Running the application](#2-the-api-on-port-3000)) and run
+  `npm run db:setup` so the new tables exist. On the deployed site, do both
+  for Neon and Vercel *before* deploying this version. Every write now
+  records to the audit log, so without the tables every booking fails.
 - **Keycloak.** If `npm run token` fails with `invalid_scope` for
-  `bookings:read`, the local Keycloak volume probably holds an old copy of
-  the realm. The reset command is under Troubleshooting in `mcp/README.md`.
-  Keycloak will not start without `KC_ADMIN_PASSWORD` set.
+  `bookings:read`, the local Keycloak volume holds an old copy of the realm.
+  The reset command is under Troubleshooting in `mcp/README.md`.
+- **Token.** Run `npm run token` in `mcp/` to grant the assistant its
+  delegation. It lasts 8 hours by default. Running it again revokes the
+  previous one.
+- **Approvals.** Keep the web app's **Agent access** page open, signed in as
+  the same student, to approve the cancellation during the demo.
 - **Bookings.** The seeded bookings belong to the literal subject
-  `student-a`, not to the real Keycloak user. Book a court as `student-a` in
-  the web app first, so `list_visible_bookings` has something to show.
+  `student-a`, not to the real Keycloak user. Let the assistant book a court
+  first, so there is something to list and cancel.
 
 ## Deployment
 

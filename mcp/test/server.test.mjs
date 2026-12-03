@@ -1,6 +1,6 @@
 // Tests for the MCP server. Each test starts server.mjs as a child process, as
 // an MCP host does, and talks newline-delimited JSON-RPC over its stdin and
-// stdout. The booking API is a small fake HTTP server on a random port, so no
+// stdout. The booking API is the fake in fake-api.mjs, on a random port, so no
 // Keycloak, Postgres or real API is needed.
 //
 // Run from mcp/:  npm test
@@ -14,140 +14,10 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { startFakeApi, delegatedToken } from "./fake-api.mjs";
+
 const SERVER = fileURLToPath(new URL("../server.mjs", import.meta.url));
-const PROBLEMS = "https://api.example.com/problems";
 const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-
-// ---------------------------------------------------------------------------
-// The fake API. 24 courts: crt_test05 is the only "Hall C" one, even indexes
-// are retired, and crt_test07 is active but not available. Cursors are offsets.
-// ---------------------------------------------------------------------------
-
-const courts = Array.from({ length: 24 }, (_, i) => ({
-  id: `crt_test${String(i).padStart(2, "0")}`,
-  name: i === 5 ? "Hall C Court 9" : `Court ${i}`,
-  location: "UGM Sports Hall",
-  courtType: "indoor",
-  status: i % 2 === 0 ? "retired" : "active",
-  isAvailable: i !== 7
-}));
-
-function startFakeApi() {
-  const requests = [];
-  const bookings = [];
-  const keys = new Map();
-
-  const server = http.createServer(async (req, res) => {
-    let raw = "";
-    for await (const chunk of req) raw += chunk;
-    const url = new URL(req.url, "http://fake");
-    const auth = req.headers.authorization;
-    requests.push({
-      method: req.method,
-      path: url.pathname,
-      query: Object.fromEntries(url.searchParams),
-      auth,
-      idempotencyKey: req.headers["idempotency-key"],
-      body: raw ? JSON.parse(raw) : undefined
-    });
-
-    const send = (status, body, headers = {}) => {
-      res.writeHead(status, { "Content-Type": "application/json", ...headers });
-      res.end(body === undefined ? "" : JSON.stringify(body));
-    };
-    const problem = (status, slug, extra = {}) =>
-      send(status, { type: `${PROBLEMS}/${slug}`, title: slug, status, ...extra });
-
-    if (!auth || auth === "Bearer expired") return problem(401, "unauthenticated");
-    if (auth === "Bearer busy") return send(429, undefined, { "Retry-After": "30" });
-
-    if (req.method === "GET" && url.pathname === "/v1/courts") {
-      const status = url.searchParams.get("status");
-      const limit = Number(url.searchParams.get("limit") || 20);
-      const offset = Number(url.searchParams.get("cursor") || 0);
-      const all = status ? courts.filter((c) => c.status === status) : courts;
-      const body = { items: all.slice(offset, offset + limit) };
-      if (offset + limit < all.length) body.nextCursor = String(offset + limit);
-      return send(200, body);
-    }
-
-    const courtMatch = url.pathname.match(/^\/v1\/courts\/([^/]+)$/);
-    if (req.method === "GET" && courtMatch) {
-      const court = courts.find((c) => c.id === courtMatch[1]);
-      return court ? send(200, court) : problem(404, "not-found", { detail: "Court not found" });
-    }
-
-    if (req.method === "GET" && url.pathname === "/v1/bookings") {
-      return send(200, { items: bookings });
-    }
-
-    const bookingMatch = url.pathname.match(/^\/v1\/bookings\/([^/]+)$/);
-    if (req.method === "GET" && bookingMatch) {
-      const booking = bookings.find((b) => b.id === bookingMatch[1]);
-      return booking ? send(200, booking) : problem(404, "not-found", { detail: "Booking not found" });
-    }
-
-    if (req.method === "POST" && url.pathname === "/v1/bookings") {
-      if (auth === "Bearer readonly") {
-        return problem(403, "insufficient-scope", {
-          detail: "This operation requires the bookings:write scope",
-          requiredScopes: ["bookings:write"]
-        });
-      }
-
-      const key = req.headers["idempotency-key"];
-      const body = JSON.parse(raw);
-      const fingerprint = JSON.stringify([body.courtId, body.startTime, body.endTime]);
-
-      if (keys.has(key)) {
-        const stored = keys.get(key);
-        return stored.fingerprint === fingerprint
-          ? send(201, stored.booking)
-          : problem(409, "idempotency-key-reuse", { detail: "Key used for a different body" });
-      }
-
-      const court = courts.find((c) => c.id === body.courtId);
-      if (!court) {
-        return problem(422, "validation-failed", {
-          detail: `Court ${body.courtId} does not exist`,
-          "invalid-params": [{ name: "courtId", reason: "That court does not exist" }]
-        });
-      }
-      if (court.status !== "active" || !court.isAvailable) {
-        return problem(409, "court-slot-unavailable", { detail: "Court is retired or not available" });
-      }
-
-      const start = Date.parse(body.startTime);
-      const end = Date.parse(body.endTime);
-      const clash = bookings.find(
-        (b) => b.courtId === body.courtId && Date.parse(b.startTime) < end && start < Date.parse(b.endTime)
-      );
-      if (clash) {
-        return problem(409, "court-slot-unavailable", {
-          detail: "That court is already booked for an overlapping time slot",
-          conflictingBookingId: clash.id
-        });
-      }
-
-      const booking = { id: `bkg_fake${bookings.length + 1}`, ...body, status: "confirmed" };
-      bookings.push(booking);
-      keys.set(key, { fingerprint, booking });
-      return send(201, booking, { Location: `/v1/bookings/${booking.id}` });
-    }
-
-    return problem(404, "not-found");
-  });
-
-  return new Promise((resolve) => {
-    server.listen(0, "127.0.0.1", () => {
-      resolve({
-        base: `http://127.0.0.1:${server.address().port}/v1`,
-        requests,
-        close: () => new Promise((r) => server.close(r))
-      });
-    });
-  });
-}
 
 // ---------------------------------------------------------------------------
 // A minimal MCP client over the server's stdio.
@@ -236,6 +106,15 @@ async function startClient({ token = "good", baseUrl = api.base, envFile = "none
   };
 }
 
+async function withClient(options, work) {
+  const client = await startClient(options);
+  try {
+    await work(client);
+  } finally {
+    await client.close();
+  }
+}
+
 function assertErrorShape(data) {
   for (const field of ["error", "message", "retryable", "retryAfter", "suggestion"]) {
     assert.ok(field in data, `error result is missing "${field}"`);
@@ -269,19 +148,23 @@ after(async () => {
 // Discovery
 // ---------------------------------------------------------------------------
 
-test("tools/list advertises five tools with honest annotations", async () => {
+const READ_TOOLS = [
+  "search_courts",
+  "get_court_details",
+  "list_visible_bookings",
+  "get_booking_details",
+  "get_confirmation",
+  "get_agent_permissions",
+  "list_agent_activity"
+];
+
+test("tools/list advertises nine tools with honest annotations", async () => {
   const { result } = await client.rpc("tools/list", {});
   const tools = Object.fromEntries(result.tools.map((t) => [t.name, t]));
 
-  assert.deepEqual(Object.keys(tools).sort(), [
-    "book_court",
-    "get_booking_details",
-    "get_court_details",
-    "list_visible_bookings",
-    "search_courts"
-  ]);
+  assert.deepEqual(Object.keys(tools).sort(), [...READ_TOOLS, "book_court", "cancel_booking"].sort());
 
-  for (const name of ["search_courts", "get_court_details", "list_visible_bookings", "get_booking_details"]) {
+  for (const name of READ_TOOLS) {
     assert.equal(tools[name].annotations.readOnlyHint, true, `${name} should be read-only`);
   }
 
@@ -290,10 +173,20 @@ test("tools/list advertises five tools with honest annotations", async () => {
   assert.equal(book.annotations.destructiveHint, false);
   assert.equal(book.annotations.idempotentHint, true);
   assert.ok(book.inputSchema.required.includes("idempotencyKey"));
-  // The slide-3 checklist: every heading must be in the description.
-  for (const part of ["PRECONDITIONS", "SIDE EFFECTS", "UNITS", "REVERSIBILITY", "RETRIES"]) {
-    assert.match(book.description, new RegExp(part));
+
+  const cancel = tools.cancel_booking;
+  assert.equal(cancel.annotations.readOnlyHint, false);
+  assert.equal(cancel.annotations.destructiveHint, true, "cancelling cannot be undone");
+  assert.equal(cancel.annotations.idempotentHint, true);
+
+  // The slide-3 checklist: every heading must be in both write tools.
+  for (const tool of [book, cancel]) {
+    for (const part of ["PRECONDITIONS", "SIDE EFFECTS", "REVERSIBILITY", "RETRIES"]) {
+      assert.match(tool.description, new RegExp(part), `${tool.name}: ${part}`);
+    }
   }
+  assert.match(book.description, /UNITS/);
+  assert.match(book.description, /LIMITS/);
 
   // No tool takes an owner: the API derives it from the token.
   for (const tool of result.tools) {
@@ -432,18 +325,131 @@ test("book_court refuses a malformed key or time before calling the API", async 
   assert.equal(api.requests.length, 0);
 });
 
+test("book_court outside the delegation's caps is refused and names the cap", async () => {
+  await withClient({ token: "capped" }, async (capped) => {
+    const { isError, data } = await capped.call("book_court", BOOKING);
+    assert.equal(isError, true);
+    assertErrorShape(data);
+    assert.equal(data.error, "delegation-cap-exceeded");
+    assert.equal(data.retryable, false);
+    assert.equal(data.cap, "maxBookingsPerDay");
+    assert.equal(data.limit, 2);
+    assert.match(data.suggestion, /get_agent_permissions/);
+  });
+});
+
 test("book_court with a read-only token is insufficient-scope and names the scope", async () => {
-  const readOnly = await startClient({ token: "readonly" });
-  try {
+  await withClient({ token: "readonly" }, async (readOnly) => {
     const { data } = await readOnly.call("book_court", BOOKING);
     assertErrorShape(data);
     assert.equal(data.error, "insufficient-scope");
     assert.equal(data.retryable, false);
     assert.deepEqual(data.requiredScopes, ["bookings:write"]);
     assert.match(data.suggestion, /npm run token/);
-  } finally {
-    await readOnly.close();
-  }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// cancel_booking and the confirmation gate
+// ---------------------------------------------------------------------------
+
+test("cancel_booking with a delegated token waits for the user's approval", async () => {
+  const token = delegatedToken();
+
+  await withClient({ token }, async (agent) => {
+    const made = await agent.call("book_court", {
+      ...BOOKING,
+      courtId: "crt_test11",
+      idempotencyKey: "2b3c4d5e-6f70-4a1b-8c2d-3e4f5a6b7c8e"
+    });
+    const bookingId = made.data.booking.id;
+
+    api.requests.length = 0;
+    const asked = await agent.call("cancel_booking", { bookingId, reason: "Exam moved" });
+    assert.equal(asked.isError, false);
+    assert.equal(asked.data.status, "awaiting-approval");
+    assert.match(asked.data.confirmation.id, /^cnf_/);
+    assert.match(asked.data.note, /Nothing is cancelled yet/);
+
+    // It read the booking first and cancelled against that exact version.
+    const [read, cancel] = api.requests;
+    assert.equal(read.method, "GET");
+    assert.equal(cancel.method, "POST");
+    assert.equal(cancel.ifMatch, `"etag-${bookingId}-confirmed"`);
+    assert.deepEqual(cancel.body, { reason: "Exam moved" });
+
+    assert.equal(api.bookings.find((b) => b.id === bookingId).status, "confirmed");
+
+    const again = await agent.call("cancel_booking", { bookingId, reason: "Exam moved" });
+    assert.equal(again.data.confirmation.id, asked.data.confirmation.id);
+
+    const waiting = await agent.call("get_confirmation", { confirmationId: asked.data.confirmation.id });
+    assert.equal(waiting.data.status, "pending");
+
+    api.decide(asked.data.confirmation.id, "approved");
+
+    const decided = await agent.call("get_confirmation", { confirmationId: asked.data.confirmation.id });
+    assert.equal(decided.data.status, "approved");
+  });
+});
+
+test("cancel_booking with the user's own token cancels at once", async () => {
+  const made = await client.call("book_court", {
+    ...BOOKING,
+    courtId: "crt_test13",
+    idempotencyKey: "3c4d5e6f-7081-4a1b-8c2d-3e4f5a6b7c8f"
+  });
+
+  const { data } = await client.call("cancel_booking", { bookingId: made.data.booking.id, reason: "No longer needed" });
+  assert.equal(data.status, "cancelled");
+  assert.equal(data.cancellation.bookingId, made.data.booking.id);
+});
+
+test("get_confirmation on an unknown id points back to cancel_booking", async () => {
+  const { data } = await client.call("get_confirmation", { confirmationId: "cnf_missing" });
+  assert.equal(data.error, "not-found");
+  assert.match(data.suggestion, /cancel_booking/);
+});
+
+// ---------------------------------------------------------------------------
+// The agent's own delegation and activity
+// ---------------------------------------------------------------------------
+
+test("get_agent_permissions reads the delegation named in the agent's token", async () => {
+  const token = delegatedToken({ sub: "student-7", dlg: "dlg_perm1" });
+
+  await withClient({ token }, async (agent) => {
+    const { isError, data } = await agent.call("get_agent_permissions");
+    assert.equal(isError, false);
+    assert.equal(data.actingFor, "student-7");
+    assert.equal(data.actingAs, "agent:badminton-mcp");
+    assert.equal(data.delegation.id, "dlg_perm1");
+    assert.equal(data.delegation.caps.maxBookingsPerDay, 2);
+  });
+});
+
+test("get_agent_permissions says so when the agent holds a non-delegated token", async () => {
+  const { isError, data } = await client.call("get_agent_permissions");
+  assert.equal(isError, true);
+  assert.equal(data.error, "not-delegated");
+  assert.match(data.suggestion, /npm run token/);
+});
+
+test("list_agent_activity returns the agent's audit trail", async () => {
+  const token = delegatedToken({ dlg: "dlg_activity1" });
+
+  await withClient({ token }, async (agent) => {
+    await agent.call("book_court", {
+      ...BOOKING,
+      courtId: "crt_test15",
+      idempotencyKey: "4d5e6f70-8192-4a1b-8c2d-3e4f5a6b7c90"
+    });
+
+    const { data } = await agent.call("list_agent_activity", { limit: 10 });
+    assert.ok(data.items.length >= 1);
+    assert.ok(data.items.every((e) => e.delegationId === "dlg_activity1"));
+    assert.equal(data.items[0].action, "booking.create");
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -451,8 +457,7 @@ test("book_court with a read-only token is insufficient-scope and names the scop
 // ---------------------------------------------------------------------------
 
 test("401 is unauthenticated and tells the user to run npm run token", async () => {
-  const expired = await startClient({ token: "expired" });
-  try {
+  await withClient({ token: "expired" }, async (expired) => {
     const { isError, data } = await expired.call("list_visible_bookings", {});
     assert.equal(isError, true);
     assertErrorShape(data);
@@ -460,9 +465,16 @@ test("401 is unauthenticated and tells the user to run npm run token", async () 
     assert.equal(data.httpStatus, 401);
     assert.equal(data.retryable, false);
     assert.match(data.suggestion, /npm run token/);
-  } finally {
-    await expired.close();
-  }
+  });
+});
+
+test("a revoked delegation is reported as revoked, not retried", async () => {
+  await withClient({ token: "revoked" }, async (revoked) => {
+    const { data } = await revoked.call("list_visible_bookings", {});
+    assert.equal(data.error, "unauthenticated");
+    assert.equal(data.retryable, false);
+    assert.match(data.suggestion, /revoked/);
+  });
 });
 
 test("404s name the tool to call instead", async () => {
@@ -477,16 +489,13 @@ test("404s name the tool to call instead", async () => {
 });
 
 test("429 is retryable and carries retryAfter in seconds", async () => {
-  const busy = await startClient({ token: "busy" });
-  try {
+  await withClient({ token: "busy" }, async (busy) => {
     const { data } = await busy.call("search_courts", {});
     assertErrorShape(data);
     assert.equal(data.error, "rate-limited");
     assert.equal(data.retryable, true);
     assert.equal(data.retryAfter, 30);
-  } finally {
-    await busy.close();
-  }
+  });
 });
 
 test("API down is api-unreachable, and book_court says to reuse the same key", async () => {
@@ -497,16 +506,14 @@ test("API down is api-unreachable, and book_court says to reuse the same key", a
       probe.close(() => resolve(port));
     });
   });
-  const down = await startClient({ baseUrl: `http://127.0.0.1:${port}/v1` });
-  try {
+
+  await withClient({ baseUrl: `http://127.0.0.1:${port}/v1` }, async (down) => {
     const { data } = await down.call("book_court", BOOKING);
     assertErrorShape(data);
     assert.equal(data.error, "api-unreachable");
     assert.equal(data.retryable, true);
     assert.match(data.suggestion, /same idempotencyKey/);
-  } finally {
-    await down.close();
-  }
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -515,8 +522,8 @@ test("API down is api-unreachable, and book_court says to reuse the same key", a
 
 test("a token written to the env file later is used without restarting the server", async () => {
   const envFile = "refresh.env";
-  const fresh = await startClient({ token: "", baseUrl: "", envFile });
-  try {
+
+  await withClient({ token: "", baseUrl: "", envFile }, async (fresh) => {
     const before = await fresh.call("list_visible_bookings", {});
     assertErrorShape(before.data);
     assert.equal(before.data.error, "missing-token");
@@ -531,9 +538,7 @@ test("a token written to the env file later is used without restarting the serve
     const after = await fresh.call("list_visible_bookings", {});
     assert.equal(after.isError, false);
     assert.equal(api.requests[0].auth, "Bearer fromfile");
-  } finally {
-    await fresh.close();
-  }
+  });
 });
 
 test("the example idempotency key in book_court's schema is a valid UUID v4", async () => {

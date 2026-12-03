@@ -18,6 +18,7 @@ import BookingForm from "./views/BookingForm";
 import BookingDetail from "./views/BookingDetail";
 import CancelBooking from "./views/CancelBooking";
 import AdminCourts from "./views/AdminCourts";
+import AgentAccess from "./views/AgentAccess";
 
 // A.2 item 2 — the menu differs by role. This is user experience only: it
 // saves a customer from walking into a refusal they cannot do anything
@@ -49,6 +50,12 @@ function Navigation() {
 
           <Link to="/bookings/new">
             Book a court
+          </Link>
+
+          {" | "}
+
+          <Link to="/agents">
+            Agent access
           </Link>
         </>
       )}
@@ -181,6 +188,11 @@ function App() {
           <Route
             path="/admin/courts"
             element={<AdminCourts />}
+          />
+
+          <Route
+            path="/agents"
+            element={<AgentAccess />}
           />
 
           <Route

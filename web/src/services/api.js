@@ -184,6 +184,37 @@ export function retireCourt(courtId, body, etag) {
   });
 }
 
+// Week 14 — AI agents acting for the student (the Agent access page).
+//
+// These are the operations an agent's own token is refused on: only the
+// student, signed in here, can withdraw an agent's access or approve what it
+// asked for. That is what makes this page the human side of the
+// confirmation gate.
+
+export function listDelegations() {
+  return request("/delegations");
+}
+
+export function revokeDelegation(delegationId) {
+  return request(`/delegations/${delegationId}/revocation`, { method: "POST" });
+}
+
+export function listConfirmations(status) {
+  return request(`/confirmations${status ? `?status=${status}` : ""}`);
+}
+
+export function approveConfirmation(confirmationId) {
+  return request(`/confirmations/${confirmationId}/approval`, { method: "POST" });
+}
+
+export function rejectConfirmation(confirmationId) {
+  return request(`/confirmations/${confirmationId}/rejection`, { method: "POST" });
+}
+
+export function listAuditEvents(limit = 30) {
+  return request(`/audit-events?limit=${limit}`);
+}
+
 // Sign-out clears the cached representations along with the session: the
 // next person to use this browser must not find the previous one's
 // bookings sitting in memory.
