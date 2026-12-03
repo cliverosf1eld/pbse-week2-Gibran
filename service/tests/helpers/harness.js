@@ -43,6 +43,11 @@ async function startTestService() {
   process.env.OIDC_JWKS_URI = jwks.url;
   process.env.LOG_LEVEL = process.env.LOG_LEVEL || "silent";
 
+  // Delegated tokens (Week 14) are signed with this. A test-only value, so a
+  // token minted here is refused by any real deployment.
+  process.env.DELEGATION_SECRET =
+    process.env.DELEGATION_SECRET || `test-only-delegation-secret-${randomId("")}-padding`;
+
   const app = require("../../src/app");
   const pool = require("../../src/store/db");
 
@@ -138,11 +143,18 @@ async function startTestService() {
     await pool.end();
   }
 
+  // Straight SQL, for the checks the API cannot answer about itself: that a
+  // row did or did not change, and that the audit log refuses edits.
+  function query(sql, params) {
+    return pool.query(sql, params);
+  }
+
   return {
     base,
     request,
     givenBookingOwnedBy,
     readBookingRow,
+    query,
     stop,
     courtId: TEST_COURT_ID
   };

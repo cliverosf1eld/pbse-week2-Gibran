@@ -3,7 +3,7 @@ openapi: 3.1.0
 info:
   title: Badminton Court Booking API
   # The version of this DOCUMENT. Not the same as the v1 in the URL.
-  version: 1.2.1
+  version: 1.3.0
   description: |
     Books badminton courts at a university sports hall.
 
@@ -89,6 +89,38 @@ info:
     `409 court-slot-unavailable`, as does a slot that overlaps an existing
     confirmed booking.
 
+    ## Agents acting for a user
+
+    A student can let an AI agent act for them without handing it their own
+    token. `POST /v1/delegations` works like an OAuth 2.0 token exchange
+    (RFC 8693): the student presents their own token and receives a
+    narrower, **delegated** token for the agent. Its `sub` is the student,
+    its `act.sub` is the agent (`agent:<agentId>`), and its `scope` is
+    never wider than the student's own and never administrative.
+
+    A delegated token is accepted wherever its scopes allow, with four
+    differences:
+
+    1. **Revocation.** Every request carrying one reloads its delegation. Once
+       the student revokes it, or it expires, the next request is `401`.
+    2. **Caps.** `POST /v1/bookings` checks the delegation's caps: a maximum
+       number of bookings per day, and a booking window in WIB (UTC+07:00).
+       A booking outside them is `403` with the problem type
+       `https://api.example.com/problems/delegation-cap-exceeded`.
+    3. **Confirmation.** Cancelling cannot be undone, so an agent cannot do
+       it directly. `POST /v1/bookings/{bookingId}/cancellation` with a
+       delegated token answers `202` with a pending confirmation, and nothing
+       changes until the student approves it with their own token at
+       `POST /v1/confirmations/{confirmationId}/approval`.
+    4. **Human-only operations.** Granting or revoking a delegation and
+       approving or rejecting a confirmation refuse a delegated token with
+       `403 delegated-token-not-allowed`.
+
+    Every change (a booking made or cancelled, a court retired, a
+    delegation granted or revoked, a confirmation requested or decided) is
+    recorded in an append-only audit log in the same transaction as the
+    change itself. `GET /v1/audit-events` returns the caller's own trail.
+
 servers:
   # Only the deployed service is listed. A localhost entry would advertise
   # an address that exists on one developer's machine and nowhere else, to
@@ -110,6 +142,11 @@ tags:
       A reservation of one court for one interval. Bookings are owned: the
       caller who created one may read and cancel it, and nobody else may,
       unless they hold `bookings:fulfil`.
+  - name: Agents
+    description: |
+      Letting an AI agent act for a student: delegations and the tokens they
+      issue, confirmations the student must approve, and the audit trail of
+      everything done on the student's behalf.
   - name: Service
     description: Operational endpoints, called by the hosting platform rather than by a user.
 
@@ -321,6 +358,13 @@ paths:
         create multiple bookings when the client retries the request.
         Clients MUST generate an Idempotency-Key when the user confirms
         the booking and MUST reuse the same key for retries of that intent.
+
+        With an agent's delegated token, the booking must also fit the
+        delegation's caps: no more than `maxBookingsPerDay` bookings made
+        through it per day (WIB), and a slot that starts and ends inside its
+        booking window on one day. Otherwise the answer is `403` with the
+        problem type `delegation-cap-exceeded`, whose `cap` member names the
+        cap that refused it.
       parameters:
         - name: Idempotency-Key
           in: header
@@ -431,6 +475,12 @@ paths:
 
         A booking belonging to another caller is answered 404, the same
         as one that does not exist.
+
+        Called with an agent's **delegated** token, this does not cancel.
+        Cancelling cannot be undone, so the agent gets `202` with a pending
+        Confirmation, and the booking is cancelled only when the student
+        approves it at `POST /v1/confirmations/{confirmationId}/approval`.
+        Asking again while one is pending returns the same Confirmation.
       requestBody:
         required: true
         content:
@@ -474,6 +524,18 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Cancellation' }
+        '202':
+          description: |
+            Delegated token only. Nothing was cancelled; the student must
+            approve the returned Confirmation first.
+          headers:
+            Location:
+              description: URI of the Confirmation.
+              schema: { type: string }
+              example: /v1/confirmations/cnf_4b1e9c0d2a7f
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Confirmation' }
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
@@ -606,6 +668,324 @@ paths:
                 to: retired
                 allowedFrom: [active]
 
+  # -------------------------------------------------------------------
+  # Agents acting for a student (Meeting 13, steps 5-8). A delegation is
+  # the student's grant; it issues the delegated token an agent presents.
+  # -------------------------------------------------------------------
+  /delegations:
+    get:
+      operationId: listDelegations
+      summary: List the caller's delegations
+      tags: [Agents]
+      security:
+        - oauth2: []
+      description: |
+        Every delegation the caller has granted, newest first, including
+        revoked and expired ones, so the student can see which agents have
+        had access. Needs the student's own token: a delegated token is
+        refused with `403 delegated-token-not-allowed`.
+      responses:
+        '200':
+          description: The caller's delegations.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/Delegation' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+    post:
+      operationId: createDelegation
+      summary: Grant an agent a delegated token
+      tags: [Agents]
+      security:
+        - oauth2: []
+      description: |
+        The token exchange. The student presents their own token and
+        receives a delegated token for one agent, with:
+
+        - `sub`: the student, on whose behalf the agent acts;
+        - `act.sub`: `agent:<agentId>`, the agent that is acting (RFC 8693);
+        - `scope`: the requested scopes, each of which the student's own
+          token must already carry (otherwise `403`). Administrative scopes
+          cannot be delegated at all;
+        - an expiry of `expiresInMinutes`.
+
+        The caps are stored with the delegation and enforced by the server
+        on every booking the agent makes. The token is returned once, in
+        this response, which is never cached.
+
+        Needs the student's own token: an agent cannot grant itself, or
+        another agent, more authority.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/NewDelegation' }
+      responses:
+        '201':
+          description: Granted. The body carries the delegated token.
+          headers:
+            Location:
+              description: URI of the delegation.
+              schema: { type: string }
+              example: /v1/delegations/dlg_7c2d9e1fa04b
+            Cache-Control:
+              description: '`no-store`: the response carries a credential.'
+              schema: { type: string }
+              example: no-store
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DelegationGrant' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '422': { $ref: '#/components/responses/UnprocessableEntity' }
+        '503':
+          description: |
+            This deployment has no signing secret for delegated tokens, so it
+            cannot grant delegations. Every other operation still works.
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+              example:
+                type: https://api.example.com/problems/delegation-unavailable
+                title: Agent delegation is not configured on this service
+                status: 503
+
+  /delegations/{delegationId}:
+    parameters:
+      - $ref: '#/components/parameters/DelegationId'
+    get:
+      operationId: getDelegation
+      summary: Read one delegation
+      tags: [Agents]
+      security:
+        - oauth2: []
+      description: |
+        The student may read any delegation they granted. An agent may read
+        the one its own token was issued under, so it can learn its caps
+        before it reaches them, and no other. Anything else is `404`, the
+        same as an identifier that does not exist.
+      responses:
+        '200':
+          description: The delegation.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Delegation' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /delegations/{delegationId}/revocation:
+    parameters:
+      - $ref: '#/components/parameters/DelegationId'
+    post:
+      operationId: revokeDelegation
+      summary: Revoke a delegation
+      tags: [Agents]
+      security:
+        - oauth2: []
+      description: |
+        Withdraws the agent's access. The delegated token is refused with
+        `401` from the agent's very next request, and any confirmation it
+        is still waiting on is rejected.
+
+        No `If-Match`, unlike the other transitions: withdrawing access is a
+        safety action and is never refused because the student's copy was
+        out of date. Revoking again is `200` with the same record. Needs the
+        student's own token.
+      responses:
+        '200':
+          description: Revoked, now or earlier.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Delegation' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  # -------------------------------------------------------------------
+  # The human-confirmation gate. An agent asking to cancel a booking gets a
+  # Confirmation; the student approves or rejects it in person.
+  # -------------------------------------------------------------------
+  /confirmations:
+    get:
+      operationId: listConfirmations
+      summary: List confirmations
+      tags: [Agents]
+      security:
+        - oauth2: []
+      description: |
+        The student sees every request their agents made; an agent sees only
+        the ones its own delegation made. Newest first.
+      parameters:
+        - name: status
+          in: query
+          required: false
+          description: |
+            Filter to one status. `expired` is a pending request that was
+            not decided in time.
+          schema:
+            type: string
+            enum: [pending, approved, rejected, expired]
+      responses:
+        '200':
+          description: The caller's confirmations.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/Confirmation' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /confirmations/{confirmationId}:
+    parameters:
+      - $ref: '#/components/parameters/ConfirmationId'
+    get:
+      operationId: getConfirmation
+      summary: Read one confirmation
+      tags: [Agents]
+      security:
+        - oauth2: []
+      description: |
+        How an agent learns whether the student approved what it asked for.
+        Not the caller's (or, for an agent, not its own delegation's) is
+        `404`, the same as an identifier that does not exist.
+      responses:
+        '200':
+          description: The confirmation.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Confirmation' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /confirmations/{confirmationId}/approval:
+    parameters:
+      - $ref: '#/components/parameters/ConfirmationId'
+    post:
+      operationId: approveConfirmation
+      summary: Approve what an agent asked for
+      tags: [Agents]
+      security:
+        - oauth2: [bookings:write]
+      description: |
+        Carries out the action under the student's own authority, in one
+        transaction with its audit records, and returns the Confirmation with
+        the resulting Cancellation.
+
+        The booking must still be the version the agent saw; if it changed,
+        the answer is `412` and nothing is cancelled. Approving again is
+        `200`. Approving one that was rejected or has expired is `409` with
+        the problem type `confirmation-not-pending`. Needs the student's own
+        token: an agent cannot approve its own request.
+      responses:
+        '200':
+          description: Approved, now or earlier.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Confirmation' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '412': { $ref: '#/components/responses/PreconditionFailed' }
+
+  /confirmations/{confirmationId}/rejection:
+    parameters:
+      - $ref: '#/components/parameters/ConfirmationId'
+    post:
+      operationId: rejectConfirmation
+      summary: Reject what an agent asked for
+      tags: [Agents]
+      security:
+        - oauth2: []
+      description: |
+        Nothing is changed and the agent is told so when it next reads the
+        Confirmation. Rejecting again, or rejecting one that expired, is
+        `200`. Rejecting one already approved is `409`, because the action
+        has happened. Needs the student's own token.
+      responses:
+        '200':
+          description: Rejected.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Confirmation' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  # -------------------------------------------------------------------
+  # The audit log, read-only by construction: there is no operation that
+  # changes or removes an event, and the table refuses it underneath.
+  # -------------------------------------------------------------------
+  /audit-events:
+    get:
+      operationId: listAuditEvents
+      summary: List the caller's audit trail
+      tags: [Agents]
+      security:
+        - oauth2: []
+      description: |
+        Everything done on the caller's behalf, newest first: by the student
+        in person, and by every agent they delegated to, including attempts
+        an agent made and was refused. An agent sees only what its own
+        delegation did.
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          description: Maximum number of events to return.
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 50
+        - name: cursor
+          in: query
+          required: false
+          description: Opaque cursor from a previous page's nextCursor.
+          schema: { type: string }
+      responses:
+        '200':
+          description: A page of audit events.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/AuditEvent' }
+                  nextCursor:
+                    type: string
+                    description: Absent on the last page.
+                    example: MTI3
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
 components:
   # ---------------------------------------------------------------
   # Security Schemes for Authentication & Authorization
@@ -625,6 +1005,11 @@ components:
         scheduled cleanup job has no user present, so it authenticates
         itself with Client Credentials and a secret held in a secret
         manager — never in this repository.
+
+        An AI agent presents a third kind: a delegated token issued by
+        `POST /v1/delegations`. It is a Bearer token like the others,
+        carrying the student as `sub`, the agent as `act.sub`, and a
+        subset of the student's scopes. See "Agents acting for a user" above.
       flows:
         authorizationCode:
           authorizationUrl: https://auth.example.com/realms/badminton/protocol/openid-connect/auth
@@ -689,6 +1074,26 @@ components:
         type: string
         pattern: '^bkg_[A-Za-z0-9]{3,}$'
       example: bkg_51Fa93cD
+
+    DelegationId:
+      name: delegationId
+      in: path
+      required: true
+      description: Opaque, server-generated.
+      schema:
+        type: string
+        pattern: '^dlg_[A-Za-z0-9]{3,}$'
+      example: dlg_7c2d9e1fa04b
+
+    ConfirmationId:
+      name: confirmationId
+      in: path
+      required: true
+      description: Opaque, server-generated.
+      schema:
+        type: string
+        pattern: '^cnf_[A-Za-z0-9]{3,}$'
+      example: cnf_4b1e9c0d2a7f
 
   schemas:
 
@@ -817,6 +1222,263 @@ components:
           type: string
           format: date-time
           example: '2026-03-04T12:14:00+07:00'
+
+    # ---------------------------------------------------------------
+    # Agents acting for a student. A Delegation is the grant; a
+    # Confirmation is an irreversible action waiting for the student; an
+    # AuditEvent is one entry in the append-only log.
+    # ---------------------------------------------------------------
+    NewDelegation:
+      type: object
+      additionalProperties: false
+      required: [agentId, scopes]
+      properties:
+        agentId:
+          type: string
+          pattern: '^[a-z][a-z0-9-]{1,39}$'
+          description: |
+            Names the agent. It becomes `act.sub` in the token, as
+            `agent:<agentId>`, and appears in the audit log beside every
+            action the agent takes.
+          example: badminton-mcp
+        scopes:
+          type: array
+          minItems: 1
+          maxItems: 3
+          uniqueItems: true
+          description: |
+            What the agent may do. Each must be a scope the student's own
+            token carries. `courts:write` and `bookings:fulfil` cannot be
+            delegated.
+          items:
+            type: string
+            enum: [courts:read, bookings:read, bookings:write]
+          example: [courts:read, bookings:read, bookings:write]
+        expiresInMinutes:
+          type: integer
+          minimum: 5
+          maximum: 1440
+          default: 480
+          description: How long the delegation and its token last.
+          example: 480
+        caps:
+          type: object
+          additionalProperties: false
+          description: |
+            Limits the server enforces on every booking the agent makes.
+            Times are in WIB (UTC+07:00); the window must end after it
+            starts (otherwise `422`).
+          properties:
+            maxBookingsPerDay:
+              type: integer
+              minimum: 0
+              maximum: 20
+              default: 2
+              description: |
+                Bookings the agent may make per calendar day in WIB,
+                counting ones later cancelled. `0` allows none.
+              example: 2
+            earliestStartTime:
+              type: string
+              pattern: '^([01][0-9]|2[0-3]):[0-5][0-9]$'
+              default: '08:00'
+              example: '08:00'
+            latestEndTime:
+              type: string
+              pattern: '^(([01][0-9]|2[0-3]):[0-5][0-9]|24:00)$'
+              default: '22:00'
+              example: '22:00'
+
+    Delegation:
+      type: object
+      required: [id, agentId, actor, scopes, caps, status, createdAt, expiresAt]
+      properties:
+        id:
+          type: string
+          pattern: '^dlg_[A-Za-z0-9]{3,}$'
+          example: dlg_7c2d9e1fa04b
+        agentId:
+          type: string
+          example: badminton-mcp
+        actor:
+          type: string
+          description: The `act.sub` claim of the delegated token.
+          example: agent:badminton-mcp
+        scopes:
+          type: array
+          items:
+            type: string
+            enum: [courts:read, bookings:read, bookings:write]
+          example: [courts:read, bookings:read, bookings:write]
+        caps:
+          type: object
+          required: [maxBookingsPerDay, earliestStartTime, latestEndTime, timeZone]
+          properties:
+            maxBookingsPerDay:
+              type: integer
+              example: 2
+            earliestStartTime:
+              type: string
+              example: '08:00'
+            latestEndTime:
+              type: string
+              example: '22:00'
+            timeZone:
+              type: string
+              enum: ['+07:00']
+              description: The offset the two times are in (WIB).
+        status:
+          type: string
+          enum: [active, revoked, expired]
+          example: active
+        createdAt:
+          type: string
+          format: date-time
+          example: '2026-12-02T09:00:00Z'
+        expiresAt:
+          type: string
+          format: date-time
+          example: '2026-12-02T17:00:00Z'
+        revokedAt:
+          type: string
+          format: date-time
+          description: Present once the delegation has been revoked.
+          example: '2026-12-02T10:30:00Z'
+
+    DelegationGrant:
+      description: |
+        A Delegation, plus the delegated token. Returned once, by
+        `POST /v1/delegations`; the token cannot be read back later.
+      allOf:
+        - $ref: '#/components/schemas/Delegation'
+        - type: object
+          required: [accessToken, tokenType]
+          properties:
+            accessToken:
+              type: string
+              description: |
+                A JWT for the agent to send as a Bearer token. Its claims are
+                `sub` (the student), `act.sub` (the agent), `scope`, `dlg`
+                (this delegation's id) and `exp`.
+              example: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...
+            tokenType:
+              type: string
+              enum: [Bearer]
+
+    Confirmation:
+      type: object
+      required: [id, action, target, reason, requestedBy, delegationId, status, createdAt, expiresAt]
+      properties:
+        id:
+          type: string
+          pattern: '^cnf_[A-Za-z0-9]{3,}$'
+          example: cnf_4b1e9c0d2a7f
+        action:
+          type: string
+          enum: [booking.cancel]
+          description: What the agent asked to do.
+        target:
+          type: object
+          required: [type, id]
+          properties:
+            type:
+              type: string
+              enum: [booking]
+            id:
+              type: string
+              example: bkg_51Fa93cD
+        reason:
+          type: string
+          example: The student asked to free up Friday evening
+        requestedBy:
+          type: string
+          description: The agent that asked, as `agent:<agentId>`.
+          example: agent:badminton-mcp
+        delegationId:
+          type: string
+          pattern: '^dlg_[A-Za-z0-9]{3,}$'
+          example: dlg_7c2d9e1fa04b
+        status:
+          type: string
+          enum: [pending, approved, rejected, expired]
+          description: |
+            `pending` until the student decides. `expired` is a pending
+            request not decided within 15 minutes; it can no longer be
+            approved.
+          example: pending
+        createdAt:
+          type: string
+          format: date-time
+          example: '2026-12-02T09:10:00Z'
+        expiresAt:
+          type: string
+          format: date-time
+          example: '2026-12-02T09:25:00Z'
+        decidedAt:
+          type: string
+          format: date-time
+          description: Present once the student has approved or rejected it.
+          example: '2026-12-02T09:12:00Z'
+        cancellation:
+          $ref: '#/components/schemas/Cancellation'
+
+    AuditEvent:
+      type: object
+      required: [id, occurredAt, action, outcome, target, details]
+      properties:
+        id:
+          type: string
+          pattern: '^evt_[0-9]+$'
+          example: evt_127
+        occurredAt:
+          type: string
+          format: date-time
+          example: '2026-12-02T09:12:00Z'
+        action:
+          type: string
+          enum:
+            - booking.create
+            - booking.cancel
+            - court.retire
+            - delegation.grant
+            - delegation.revoke
+            - confirmation.request
+            - confirmation.approve
+            - confirmation.reject
+          example: booking.create
+        outcome:
+          type: string
+          enum: [succeeded, refused]
+          description: |
+            `refused` records an attempt an agent made and the server
+            stopped, such as a booking outside its caps.
+          example: succeeded
+        target:
+          type: object
+          required: [type, id]
+          properties:
+            type:
+              type: string
+              enum: [booking, court, delegation, confirmation]
+            id:
+              type: string
+              example: bkg_51Fa93cD
+        actor:
+          type: string
+          description: |
+            Present when an agent acted, as `agent:<agentId>`. Absent when
+            the student acted in person.
+          example: agent:badminton-mcp
+        delegationId:
+          type: string
+          example: dlg_7c2d9e1fa04b
+        requestId:
+          type: string
+          description: The request's correlation identifier.
+        details:
+          type: object
+          additionalProperties: true
+          description: What was done, in the action's own terms.
 
     # ---------------------------------------------------------------
     # RFC 9457 Problem Details. Defined ONCE, referenced everywhere,
@@ -989,7 +1651,10 @@ components:
                 reason: Give a start date and time
 
     Unauthorized:
-      description: The token is absent, unverifiable, or expired.
+      description: |
+        The token is absent, unverifiable, or expired. For an agent's
+        delegated token, also when the student has revoked the delegation
+        behind it or it has expired; the `detail` then says so.
       headers:
         WWW-Authenticate:
           schema: { type: string }
@@ -999,7 +1664,13 @@ components:
           schema: { $ref: '#/components/schemas/Problem' }
           
     Forbidden:
-      description: The token is valid but does not carry the scope this operation requires.
+      description: |
+        The token is valid but may not do this. Most often it does not carry
+        the scope the operation requires (`insufficient-scope`, naming the
+        scope in `requiredScopes`). For an agent's delegated token it can
+        also be `delegation-cap-exceeded` (outside the delegation's caps) or
+        `delegated-token-not-allowed` (an operation only the student in
+        person may perform).
       headers:
         WWW-Authenticate:
           schema: { type: string }

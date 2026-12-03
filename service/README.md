@@ -72,6 +72,15 @@ produce it.
 | Court is retired or unavailable | 409 | `…/problems/court-slot-unavailable` | `courtId`, `status` |
 | Court already booked for an overlapping slot | 409 | `…/problems/court-slot-unavailable` | `courtId`, `conflictingBookingId` |
 | Same idempotency key, different body | 409 | `…/problems/idempotency-key-reuse` | — |
+| Delegated token: delegation revoked or expired | 401 | `…/problems/unauthenticated` | — (`detail` says why) |
+| Delegated token: booking outside the delegation's caps | 403 | `…/problems/delegation-cap-exceeded` | `cap`, `limit` |
+| Delegated token on a human-only operation | 403 | `…/problems/delegated-token-not-allowed` | — |
+| Body fails the `NewDelegation` schema | 400 | `…/problems/malformed-request` | `invalid-params` |
+| Delegating a scope the caller's own token lacks | 403 | `…/problems/insufficient-scope` | `requiredScopes` |
+| Booking window ends before it starts | 422 | `…/problems/validation-failed` | `invalid-params` |
+| Approving a confirmation that was rejected or expired | 409 | `…/problems/confirmation-not-pending` | `confirmationStatus` |
+| Booking changed after the agent asked to cancel it | 412 | `…/problems/precondition-failed` | `currentVersion` |
+| No `DELEGATION_SECRET` configured | 503 | `…/problems/delegation-unavailable` | — |
 | Anything unplanned | 500 | `…/problems/internal-error` | — |
 
 `…` stands for `https://api.example.com`. Every `type` is stable: the same cause
@@ -144,6 +153,8 @@ under the same key.
 | `src/representations/` | The only layer that decides which fields the caller sees. |
 | `src/problem.js` | One failure shape for the whole API. |
 | `src/middleware/error.js` | Catches what nobody planned for; details to the log, never to the body. |
+| `src/store/transaction.js` | `withTransaction`: a change and its audit record commit together. |
+| `src/auth/delegation*.js` | Delegated tokens, the caps, and the operations only a human may perform. |
 | `db/schema.sql` | Every `CREATE TABLE`, runnable from an empty database. |
 
 Column names are internal; response field names are the contract's. The
@@ -192,8 +203,9 @@ realm from being accepted here.
 ## Tests
 
 ```bash
-npm run test:authz      # authorisation: needs a throwaway Postgres in DATABASE_URL
-npm run test:contract   # schemathesis against openapi.yaml; needs TOKEN and a running service
+npm run test:authz       # authorisation: needs a throwaway Postgres in DATABASE_URL
+npm run test:delegation  # agents: delegated tokens, caps, confirmation gate, audit log, revocation
+npm run test:contract    # schemathesis against openapi.yaml; needs TOKEN and a running service
 ```
 
 `tests/authz/` needs no authorisation server. It generates its own key pair
@@ -267,3 +279,62 @@ contradictory:
 | `bookings:read` | Read bookings visible to the principal | yes | yes | yes |
 | `bookings:write` | Create and cancel own bookings | yes | | |
 | `bookings:fulfil` | Confirm, reject, or manage all bookings | | yes | yes |
+
+## Agents acting for a student (Week 14)
+
+Meeting 13 asks that an AI agent never hold the user's own credentials, and
+that what it does be bounded, confirmed and recorded. This service does that
+in four parts. [`docs/decisions/0005-delegasi-agen-dan-audit.md`](../docs/decisions/0005-delegasi-agen-dan-audit.md)
+records why it is built this way.
+
+**1. A delegated token with an `act` claim.** `POST /v1/delegations` is a token
+exchange in the sense of RFC 8693: the student sends their own token and gets
+back a narrower one for the agent, signed by this service with
+`DELEGATION_SECRET`.
+
+| Claim | Value |
+|---|---|
+| `sub` | the student, on whose behalf the agent acts |
+| `act.sub` | `agent:<agentId>`, the agent that is acting |
+| `scope` | a subset of the student's own scopes; never `courts:write` or `bookings:fulfil` |
+| `dlg` | the delegation's id |
+| `exp` | at most 24 hours ahead |
+
+[`src/auth/verify.js`](src/auth/verify.js) accepts both kinds of token, choosing
+the check by `iss`. Each check allows exactly one algorithm with its own key:
+RS256 against Keycloak's JWKS, or HS256 with the delegation secret. A delegated
+token can never be passed off as a Keycloak one, or the other way round.
+
+**2. Caps the server enforces.** Each delegation stores a maximum number of
+bookings per day and a booking window in WIB. `POST /v1/bookings` with a
+delegated token locks the delegation row, counts what the agent made today,
+checks the window, and refuses with `403 delegation-cap-exceeded` before any
+booking is written. A student booking in person is not affected.
+
+**3. A human-confirmation gate.** Cancelling cannot be undone. A delegated
+token calling `POST /v1/bookings/{id}/cancellation` gets `202` and a pending
+Confirmation instead, and the booking stays as it is. The student approves
+it with their own token at `POST /v1/confirmations/{id}/approval`, and the
+cancellation runs then. A delegated token is refused on approval, rejection,
+granting and revocation (`403 delegated-token-not-allowed`), so an agent can
+neither approve its own request nor widen its own authority.
+
+**4. An append-only audit log and revocation.**
+
+- **Written with the change.** Every change writes an `audit_log` row through
+  the same transaction client ([`src/store/transaction.js`](src/store/transaction.js)),
+  so the record and the change commit together or not at all. The changes
+  covered are a booking made or cancelled, a court retired, a delegation
+  granted or revoked, and a confirmation requested or decided. Refused agent
+  attempts are recorded too.
+- **Append-only.** `UPDATE`, `DELETE` and `TRUNCATE` on the table are revoked.
+  They are also refused by triggers, which bind the table owner as well.
+- **Revocation.** `POST /v1/delegations/{id}/revocation` withdraws access, and
+  [`src/auth/authenticate.js`](src/auth/authenticate.js) reloads the delegation
+  on every request a delegated token makes. The agent's next request after
+  revocation is `401`.
+- **Reading the trail.** `GET /v1/audit-events` gives the caller their own
+  trail. An agent sees only what its own delegation did.
+
+`DELEGATION_SECRET` must be set for delegations to be granted. Without it the
+service runs as before and `POST /v1/delegations` answers `503`.

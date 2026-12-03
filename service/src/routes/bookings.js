@@ -28,6 +28,25 @@ const {
   sendRepresentation
 } = require("../etag");
 const { mayReadBooking, mayCancelBooking } = require("../auth/ownership");
+const {
+  CONFIRMATION_TTL_MINUTES,
+  isDelegated,
+  startOfWibDay,
+  bookingWindowRefusal,
+  dailyCapRefusal
+} = require("../auth/delegation");
+const { withTransaction } = require("../store/transaction");
+const { recordAudit, whoFrom } = require("../store/audit");
+const {
+  lockDelegation,
+  countBookingsMadeSince
+} = require("../store/delegations");
+const {
+  insertConfirmation,
+  findPendingConfirmation
+} = require("../store/confirmations");
+const { toConfirmationRepresentation } = require("../representations/agents");
+const { newId } = require("../ids");
 
 const router = express.Router();
 
@@ -110,10 +129,107 @@ router.post(
       .json(storedBody);
   }
 
-  // Work
-  const court = await findCourtById(courtId);
+  // Work, in one transaction. The booking, its idempotency record and its
+  // audit record commit together or not at all, so the audit log can never
+  // describe a booking that does not exist or miss one that does.
+  const principal = req.principal;
 
-  if (!court) {
+  const outcome = await withTransaction(async (db) => {
+    // An agent's booking passes its delegation's caps first. The delegation
+    // row stays locked until this transaction ends, so two bookings from the
+    // same agent are counted one after the other and a burst cannot slip
+    // past the daily cap.
+    if (isDelegated(principal)) {
+      const delegation = await lockDelegation(db, principal.delegationId);
+      const madeToday = await countBookingsMadeSince(
+        db,
+        delegation.id,
+        startOfWibDay(new Date())
+      );
+
+      const refusal =
+        bookingWindowRefusal(delegation, startTime, endTime) ||
+        dailyCapRefusal(delegation, madeToday);
+
+      if (refusal) {
+        return { refusal };
+      }
+    }
+
+    const court = await findCourtById(courtId, db);
+
+    if (!court) {
+      return { unknownCourt: true };
+    }
+
+    if (court.status !== "active" || !court.is_available) {
+      return { unavailableCourt: court };
+    }
+
+    const clash = await findOverlappingBooking(courtId, startTime, endTime, db);
+
+    if (clash) {
+      return { clash };
+    }
+
+    // The caller's own subject is what makes this booking theirs. It comes
+    // from the verified token and never from the request body, so a client
+    // cannot create a booking in somebody else's name. With a delegated
+    // token that subject is still the student; the agent is recorded beside
+    // it, not instead of it.
+    const booking = await createBooking(
+      newBookingId(),
+      courtId,
+      startTime,
+      endTime,
+      principal.subject,
+      { db, delegationId: principal.delegationId }
+    );
+
+    const representation = toBookingRepresentation(booking, principal);
+
+    await saveIdempotencyKey(
+      idempotencyKey,
+      bodyHash,
+      201,
+      JSON.stringify(representation),
+      db
+    );
+
+    await recordAudit(db, {
+      ...whoFrom(principal),
+      action: "booking.create",
+      targetType: "booking",
+      targetId: booking.id,
+      requestId: req.id,
+      details: { courtId, startTime, endTime }
+    });
+
+    return { representation };
+  });
+
+  if (outcome.refusal) {
+    // Nothing changed, so there is no change for this record to join. It is
+    // still written: what an agent tried and was stopped from doing is
+    // exactly what the student will want to see in their audit trail.
+    await recordAudit(null, {
+      ...whoFrom(principal),
+      action: "booking.create",
+      targetType: "court",
+      targetId: courtId,
+      outcome: "refused",
+      requestId: req.id,
+      details: { cap: outcome.refusal.cap, startTime, endTime }
+    });
+
+    return problem(res, 403, "delegation-cap-exceeded", {
+      detail: outcome.refusal.detail,
+      cap: outcome.refusal.cap,
+      limit: outcome.refusal.limit
+    });
+  }
+
+  if (outcome.unknownCourt) {
     return problem(res, 422, "validation-failed", {
       detail: `Court ${courtId} does not exist`,
       "invalid-params": [
@@ -122,44 +238,23 @@ router.post(
     });
   }
 
-  if (court.status !== "active" || !court.is_available) {
+  if (outcome.unavailableCourt) {
     return problem(res, 409, "court-slot-unavailable", {
       detail: `Court ${courtId} is retired or not available for booking`,
-      courtId: court.id,
-      status: court.status
+      courtId: outcome.unavailableCourt.id,
+      status: outcome.unavailableCourt.status
     });
   }
 
-  const clash = await findOverlappingBooking(courtId, startTime, endTime);
-
-  if (clash) {
+  if (outcome.clash) {
     return problem(res, 409, "court-slot-unavailable", {
       detail: "That court is already booked for an overlapping time slot",
       courtId,
-      conflictingBookingId: clash.id
+      conflictingBookingId: outcome.clash.id
     });
   }
 
-  // The caller's own subject is what makes this booking theirs. It comes
-  // from the verified token and never from the request body, so a client
-  // cannot create a booking in somebody else's name.
-  const booking = await createBooking(
-    newBookingId(),
-    courtId,
-    startTime,
-    endTime,
-    req.principal.subject
-  );
-
-  // Representation
-  const representation = toBookingRepresentation(booking, req.principal);
-
-  await saveIdempotencyKey(
-    idempotencyKey,
-    bodyHash,
-    201,
-    JSON.stringify(representation)
-  );
+  const { representation } = outcome;
 
   // Response
   return res
@@ -359,13 +454,84 @@ router.post(
       return undefined;
     }
 
-    // 6. work, then representation.
+    // 6. An agent does not cancel; it asks. Cancelling cannot be undone (a
+    //    cancelled booking is never restored, and the slot may be taken at
+    //    once), so a delegated token gets a pending confirmation instead,
+    //    and nothing changes until the student approves it in person
+    //    (routes/confirmations.js). The ETag the agent sent is kept with the
+    //    request, so the student approves exactly the version the agent saw.
+    if (isDelegated(req.principal)) {
+      if (booking.status === "cancelled") {
+        return res.status(200).json(toCancellationRepresentation(booking));
+      }
+
+      const confirmation = await withTransaction(async (db) => {
+        // Asking twice returns the request already waiting, not a second one.
+        const waiting = await findPendingConfirmation(db, {
+          delegationId: req.principal.delegationId,
+          action: "booking.cancel",
+          targetId: bookingId
+        });
+
+        if (waiting) {
+          return waiting;
+        }
+
+        const id = newId("cnf");
+
+        const created = await insertConfirmation(db, {
+          id,
+          subject: req.principal.subject,
+          delegationId: req.principal.delegationId,
+          action: "booking.cancel",
+          targetId: bookingId,
+          reason,
+          targetEtag: currentVersion,
+          expiresAt: new Date(Date.now() + CONFIRMATION_TTL_MINUTES * 60_000)
+        });
+
+        await recordAudit(db, {
+          ...whoFrom(req.principal),
+          action: "confirmation.request",
+          targetType: "confirmation",
+          targetId: id,
+          requestId: req.id,
+          details: { action: "booking.cancel", bookingId, reason }
+        });
+
+        return created;
+      });
+
+      return res
+        .status(202)
+        .location(`/v1/confirmations/${confirmation.id}`)
+        .json(toConfirmationRepresentation(confirmation));
+    }
+
+    // 7. work, then representation, with the audit record in the same
+    //    transaction as the change.
     //
     // Already cancelled is 200 with the existing record, not 409: the
     // requested end state already holds, so the caller's intent has been
     // satisfied. The UPDATE guards on status = 'confirmed', so it touches
-    // no row in that case and returns nothing.
-    const cancelled = await cancelBooking(bookingId, reason);
+    // no row in that case and returns nothing, and nothing is audited
+    // because nothing changed.
+    const cancelled = await withTransaction(async (db) => {
+      const row = await cancelBooking(bookingId, reason, db);
+
+      if (row) {
+        await recordAudit(db, {
+          ...whoFrom(req.principal),
+          action: "booking.cancel",
+          targetType: "booking",
+          targetId: bookingId,
+          requestId: req.id,
+          details: { reason }
+        });
+      }
+
+      return row;
+    });
 
     if (!cancelled) {
       return res.status(200).json(toCancellationRepresentation(booking));

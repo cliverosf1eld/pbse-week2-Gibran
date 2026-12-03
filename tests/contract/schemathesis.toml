@@ -1,7 +1,11 @@
 [checks.positive_data_acceptance]
 # JSON Schema cannot compare two fields, so a body with endTime before
 # startTime is generated as valid input. Rejecting it with 422 is correct.
-expected-statuses = ["2xx", 401, 403, 404, 409, 422]
+#
+# 304 is the documented answer to a conditional read whose If-None-Match
+# still matches (A.7). The stateful phase sends `If-None-Match: *`, which
+# matches every current version, so 304 there is the contract working.
+expected-statuses = ["2xx", 304, 401, 403, 404, 409, 422]
 
 # POST /bookings additionally requires a version-4 Idempotency-Key header. The
 # generator does not hold header parameters to their schema for this check, so
@@ -26,8 +30,12 @@ include-name = "POST /bookings/{bookingId}/cancellation"
 [operations.checks.positive_data_acceptance]
 expected-statuses = ["2xx", 401, 403, 404, 409, 412, 422, 428]
 
+# A missing If-Match on an object that does not exist is 404, not 428: the
+# existence and ownership checks run before the precondition on purpose, so
+# a caller with no right to the object cannot learn that it exists. The
+# generator's example ids name no row, so it meets the 404 first.
 [operations.checks.missing_required_header]
-expected-statuses = [400, 401, 403, 406, 415, 422, 428]
+expected-statuses = [400, 401, 403, 404, 406, 415, 422, 428]
 
 [[operations]]
 include-name = "POST /courts/{courtId}/retirement"
@@ -35,5 +43,9 @@ include-name = "POST /courts/{courtId}/retirement"
 [operations.checks.positive_data_acceptance]
 expected-statuses = ["2xx", 401, 403, 404, 409, 412, 422, 428]
 
+# A missing If-Match on an object that does not exist is 404, not 428: the
+# existence and ownership checks run before the precondition on purpose, so
+# a caller with no right to the object cannot learn that it exists. The
+# generator's example ids name no row, so it meets the 404 first.
 [operations.checks.missing_required_header]
-expected-statuses = [400, 401, 403, 406, 415, 422, 428]
+expected-statuses = [400, 401, 403, 404, 406, 415, 422, 428]

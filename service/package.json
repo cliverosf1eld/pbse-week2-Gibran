@@ -10,11 +10,12 @@
     "start": "node src/server.js",
     "dev": "node --watch src/server.js",
     "db:setup": "node db/apply.js",
-    "test": "npm run test:authz && npm run test:cors && npm run test:conditional",
+    "test": "npm run test:authz && npm run test:cors && npm run test:conditional && npm run test:delegation",
     "test:authz": "node tests/run-suite.js authz",
     "test:contract": "bash ../tests/contract/run.sh",
     "test:cors": "node tests/run-suite.js cors",
-    "test:conditional": "node tests/run-suite.js conditional"
+    "test:conditional": "node tests/run-suite.js conditional",
+    "test:delegation": "node tests/run-suite.js delegation"
   },
   "keywords": [],
   "author": "",

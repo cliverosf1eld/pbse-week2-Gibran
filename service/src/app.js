@@ -7,6 +7,9 @@ const express = require("express");
 
 const courtsRouter = require("./routes/courts");
 const bookingsRouter = require("./routes/bookings");
+const delegationsRouter = require("./routes/delegations");
+const confirmationsRouter = require("./routes/confirmations");
+const auditRouter = require("./routes/audit");
 const authenticate = require("./auth/authenticate");
 const cors = require("./middleware/cors");
 const { notFoundHandler, globalErrorHandler } = require("./middleware/error");
@@ -64,6 +67,11 @@ app.use(authenticate);
 // Mounted under /v1 to match the server URLs in openapi.yaml.
 app.use("/v1", courtsRouter);
 app.use("/v1", bookingsRouter);
+
+// Week 14: agents acting for a student (Meeting 13, steps 5-8).
+app.use("/v1", delegationsRouter);
+app.use("/v1", confirmationsRouter);
+app.use("/v1", auditRouter);
 
 // Registered last, after every route.
 app.use(notFoundHandler);

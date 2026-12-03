@@ -1,5 +1,46 @@
 # Changelog
 
+## [1.3.0] — 2026-12-02
+
+Additive. Every operation a client already calls answers as before for the
+tokens it already holds. One existing operation gains a new response, `202`
+on cancellation, which only the new delegated tokens can receive.
+
+### Added
+
+- **Agents acting for a user** (Meeting 13, steps 5-8), described in a new
+  section of `info.description` and a new `Agents` tag.
+- `POST /v1/delegations`: the student exchanges their own token for a
+  delegated one for an agent. The new token carries `sub` (the student),
+  `act.sub` (the agent), a subset of the student's scopes, and caps.
+- `GET /v1/delegations`, `GET /v1/delegations/{delegationId}` and
+  `POST /v1/delegations/{delegationId}/revocation`. Revocation takes effect
+  on the agent's next request.
+- `GET /v1/confirmations`, `GET /v1/confirmations/{confirmationId}`, and
+  `POST /v1/confirmations/{confirmationId}/approval` and `/rejection`: the
+  human-confirmation gate.
+- `GET /v1/audit-events`: the caller's own trail from the append-only audit
+  log.
+- Schemas `NewDelegation`, `Delegation`, `DelegationGrant`,
+  `Confirmation` and `AuditEvent`; parameters `DelegationId` and
+  `ConfirmationId`.
+- Problem types `delegation-cap-exceeded` (403),
+  `delegated-token-not-allowed` (403), `confirmation-not-pending` (409) and
+  `delegation-unavailable` (503).
+
+### Changed
+
+- `POST /v1/bookings/{bookingId}/cancellation` documents `202` with a
+  Confirmation, returned only to a delegated token. A student's own token
+  still gets `201`/`200` as before.
+- `POST /v1/bookings` documents the caps a delegated token is held to. The
+  `Forbidden` and `Unauthorized` responses describe their delegated-token
+  cases.
+- `tests/contract/schemathesis.toml` now accepts two answers the contract
+  already documented: `304` to a conditional read, and `404` to a write
+  without `If-Match` on an object that does not exist. The service checks
+  existence before the precondition on purpose.
+
 ## [1.2.1] — 2026-09-20
 
 Documentation only. No schema, no operation, no status code changed, so

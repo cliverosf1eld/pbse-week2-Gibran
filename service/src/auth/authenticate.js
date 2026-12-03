@@ -7,6 +7,7 @@
 
 const { verifyAccessToken } = require("./verify");
 const { buildPrincipal } = require("./principal");
+const { findDelegationById } = require("../store/delegations");
 const { unauthorized } = require("../problem");
 const logger = require("../logger");
 
@@ -31,10 +32,11 @@ async function authenticate(req, res, next) {
     return unauthorized(res);
   }
 
+  let principal;
+
   try {
     const claims = await verifyAccessToken(token);
-    req.principal = buildPrincipal(claims);
-    return next();
+    principal = buildPrincipal(claims);
   } catch (err) {
     // The reason for the refusal is logged. The token never is — not even
     // a prefix of it, which is still a usable fraction of a credential.
@@ -44,6 +46,43 @@ async function authenticate(req, res, next) {
     );
     return unauthorized(res);
   }
+
+  // The revocation check, on every request an agent makes. A delegated
+  // token is signed and has an expiry like any other, but the student can
+  // withdraw it before then, so its signature alone is not enough: the row
+  // it names must still exist, belong to the same student, and be neither
+  // revoked nor expired. Revoking therefore takes effect on the agent's very
+  // next request, not when the token runs out.
+  //
+  // Outside the try above on purpose. A database failure here is a 500, not
+  // a reason to tell the caller their credentials are bad.
+  if (principal.delegationId) {
+    const delegation = await findDelegationById(principal.delegationId);
+
+    const usable =
+      delegation &&
+      delegation.subject === principal.subject &&
+      !delegation.revoked_at &&
+      new Date(delegation.expires_at) > new Date();
+
+    if (!usable) {
+      logger.warn(
+        { requestId: req.id, delegationId: principal.delegationId },
+        "delegated token refused: delegation revoked, expired or unknown"
+      );
+      return unauthorized(
+        res,
+        "invalid_token",
+        "The delegation behind this token has been revoked or has expired. " +
+          "The user must grant a new one."
+      );
+    }
+
+    principal.delegation = delegation;
+  }
+
+  req.principal = principal;
+  return next();
 }
 
 module.exports = authenticate;

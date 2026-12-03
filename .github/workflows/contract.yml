@@ -43,6 +43,11 @@ jobs:
       OIDC_AUDIENCE: badminton-api
       OIDC_JWKS_URI: http://127.0.0.1:9999/jwks.json
 
+      # Signs the delegated tokens agents hold (Week 14). A test-only value
+      # like the key above: a token signed with it is refused by any
+      # deployment, which is given its own secret in its own settings.
+      DELEGATION_SECRET: ci-only-delegation-secret-not-used-anywhere-else
+
     steps:
       - uses: actions/checkout@v4
 
@@ -147,6 +152,13 @@ jobs:
       # dependency-free CORS job above.
       - name: Conditional request tests
         run: npm run test:conditional
+        working-directory: service
+
+      # Week 14 / Meeting 13 steps 5-8: delegated tokens with an act claim,
+      # server-side caps, the human-confirmation gate, the append-only audit
+      # log and revocation on every request.
+      - name: Agent delegation tests
+        run: npm run test:delegation
         working-directory: service
 
       - name: Service log

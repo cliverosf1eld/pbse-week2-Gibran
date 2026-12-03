@@ -14,7 +14,11 @@ const TITLES = {
   "unauthenticated": "Authentication required",
   "insufficient-scope": "Insufficient scope",
   "precondition-required": "This operation must be conditional",
-  "precondition-failed": "The resource has changed since you last read it"
+  "precondition-failed": "The resource has changed since you last read it",
+  "delegation-cap-exceeded": "The agent's delegation does not allow this",
+  "delegated-token-not-allowed": "This needs the user's own sign-in, not an agent's token",
+  "confirmation-not-pending": "That confirmation has already been decided or has expired",
+  "delegation-unavailable": "Agent delegation is not configured on this service"
 };
 
 function problem(res, status, slug, options = {}) {
@@ -44,9 +48,13 @@ function problem(res, status, slug, options = {}) {
 
 // Layer 1 refused the request: there was no token, or it could not be
 // verified. The client's move is to obtain a fresh token and retry.
-function unauthorized(res, error = "invalid_token") {
+//
+// `detail` is optional. A delegated token whose delegation was revoked is
+// told so, because that is the one 401 where fetching a fresh token the
+// usual way will not help: the student has to grant a new delegation.
+function unauthorized(res, error = "invalid_token", detail) {
   res.set("WWW-Authenticate", `Bearer error="${error}"`);
-  return problem(res, 401, "unauthenticated");
+  return problem(res, 401, "unauthenticated", detail ? { detail } : {});
 }
 
 // Layer 2 refused it: the token verified, but it does not carry the scope

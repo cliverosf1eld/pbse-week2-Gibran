@@ -19,6 +19,8 @@
 // Verify this against a real token before relying on it. Issue one through
 // Client Credentials against the badminton-job client, decode the payload,
 // and confirm which of these claims it actually carries.
+const { DELEGATION_ISSUER } = require("./delegation-token");
+
 function kindOf(claims) {
   if (claims.client_id || claims.clientId) {
     return "service";
@@ -31,7 +33,13 @@ function kindOf(claims) {
   return "user";
 }
 
+// A delegated token (see delegation-token.js) names two parties: `sub` is
+// the student the work is done for, and `act.sub` is the agent doing it.
+// `actor` and `delegationId` are null on a token the student or a job holds
+// in person, which is how every handler tells the two cases apart.
 function buildPrincipal(claims) {
+  const delegated = claims.iss === DELEGATION_ISSUER;
+
   return {
     subject: claims.sub,
     kind: kindOf(claims),
@@ -41,7 +49,10 @@ function buildPrincipal(claims) {
       .split(" ")
       .filter(Boolean),
 
-    tokenId: claims.jti
+    tokenId: claims.jti,
+
+    actor: delegated ? claims.act.sub : null,
+    delegationId: delegated ? claims.dlg : null
   };
 }
 

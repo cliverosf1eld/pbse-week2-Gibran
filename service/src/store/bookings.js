@@ -14,8 +14,8 @@ async function checkIdempotencyKey(key) {
     return result.rows[0] || null;
 }
 
-async function saveIdempotencyKey(key, bodyHash, status, responseBody) {
-    await pool.query(
+async function saveIdempotencyKey(key, bodyHash, status, responseBody, db = pool) {
+    await db.query(
         `
         INSERT INTO idempotency_keys (key, body_hash, response_status, response_body)
         VALUES ($1, $2, $3, $4)
@@ -26,8 +26,8 @@ async function saveIdempotencyKey(key, bodyHash, status, responseBody) {
 }
 
 // Half-open intervals: a booking ending as another starts does not overlap.
-async function findOverlappingBooking(courtId, startTime, endTime) {
-    const result = await pool.query(
+async function findOverlappingBooking(courtId, startTime, endTime, db = pool) {
+    const result = await db.query(
         `
         SELECT id
         FROM bookings
@@ -42,14 +42,23 @@ async function findOverlappingBooking(courtId, startTime, endTime) {
     return result.rows[0] || null;
 }
 
-async function createBooking(bookingId, courtId, startTime, endTime, bookedBy) {
-    const result = await pool.query(
+// `delegationId` is set when an agent made the booking with a delegated
+// token, and is what the agent's daily cap counts.
+async function createBooking(
+    bookingId,
+    courtId,
+    startTime,
+    endTime,
+    bookedBy,
+    { db = pool, delegationId = null } = {}
+) {
+    const result = await db.query(
         `
-        INSERT INTO bookings (id, court_id, start_time, end_time, status, booked_by)
-        VALUES ($1, $2, $3, $4, 'confirmed', $5)
+        INSERT INTO bookings (id, court_id, start_time, end_time, status, booked_by, delegation_id)
+        VALUES ($1, $2, $3, $4, 'confirmed', $5, $6)
         RETURNING *
         `,
-        [bookingId, courtId, startTime, endTime, bookedBy]
+        [bookingId, courtId, startTime, endTime, bookedBy, delegationId]
     );
     return result.rows[0];
 }
@@ -59,8 +68,8 @@ async function createBooking(bookingId, courtId, startTime, endTime, bookedBy) {
 // store function that returned null for "not yours" would make the two
 // conditions indistinguishable *here*, where the handler still needs to tell
 // them apart in order to be sure it is answering both identically.
-async function findBookingById(bookingId) {
-    const result = await pool.query(
+async function findBookingById(bookingId, db = pool) {
+    const result = await db.query(
         `
         SELECT id, court_id, start_time, end_time, status,
                booked_by, cancelled_at, cancel_reason
@@ -126,8 +135,8 @@ function listForPrincipal(principal, { status, limit, cursor }) {
 // the WHERE clause makes the write itself idempotent: cancelling an already
 // cancelled booking touches no row, and the handler answers 200 with the
 // record that is already there.
-async function cancelBooking(bookingId, reason) {
-    const result = await pool.query(
+async function cancelBooking(bookingId, reason, db = pool) {
+    const result = await db.query(
         `
         UPDATE bookings
         SET status = 'cancelled',

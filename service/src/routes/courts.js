@@ -10,6 +10,8 @@ const {
 } = require("../representations/courts");
 const { problem, invalidParam } = require("../problem");
 const requireScope = require("../auth/require-scope");
+const { withTransaction } = require("../store/transaction");
+const { recordAudit, whoFrom } = require("../store/audit");
 const { parseReason } = require("../schemas/reason");
 const {
   computeETag,
@@ -212,7 +214,24 @@ router.post(
     // Already retired is 200 with the existing record, not 409: the end
     // state the caller asked for already holds. The UPDATE guards on
     // status = 'active', so it touches no row in that case.
-    const retired = await retireCourt(courtId, parsed.data.reason);
+    //
+    // The retirement and its audit record are one transaction.
+    const retired = await withTransaction(async (db) => {
+      const row = await retireCourt(courtId, parsed.data.reason, db);
+
+      if (row) {
+        await recordAudit(db, {
+          ...whoFrom(req.principal),
+          action: "court.retire",
+          targetType: "court",
+          targetId: courtId,
+          requestId: req.id,
+          details: { reason: parsed.data.reason }
+        });
+      }
+
+      return row;
+    });
 
     if (!retired) {
       return res.status(200).json(toRetirementRepresentation(court));

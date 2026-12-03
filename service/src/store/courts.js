@@ -1,7 +1,7 @@
 const pool = require("./db");
 
-async function findCourtById(courtId) {
-  const result = await pool.query(
+async function findCourtById(courtId, db = pool) {
+  const result = await db.query(
     `
     SELECT
       id,
@@ -50,8 +50,8 @@ async function findAllCourts(status, limit, cursor) {
 // read-then-write check; only one can win this one, and the loser touches
 // no row and gets back nothing. Retirement is terminal, so there is no
 // transition out of 'retired' to worry about.
-async function retireCourt(courtId, reason) {
-  const result = await pool.query(
+async function retireCourt(courtId, reason, db = pool) {
+  const result = await db.query(
     `
     UPDATE courts
        SET status = 'retired',
