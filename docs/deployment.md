@@ -31,11 +31,14 @@ Expected:
 ```
 applying schema.sql ... ok
 applying seed.sql ... ok
-tables: bookings, courts, idempotency_keys
+tables: audit_log, bookings, confirmations, courts, delegations, idempotency_keys
 ```
 
-If all three tables are not listed, stop. A missing `bookings` table shows up
-later as a 500 on every write.
+If all six tables are not listed, stop. A missing `bookings` table shows up
+later as a 500 on every write. So does a missing `audit_log`, because since
+Week 14 every write is recorded there in the same transaction. A database
+set up before Week 14 therefore needs `npm run db:setup` run again before
+this version is deployed.
 
 ## 3. Service (Vercel)
 
@@ -56,9 +59,13 @@ later as a 500 on every write.
    | `OIDC_JWKS_URI` | the realm's JWKS endpoint |
    | `OIDC_AUDIENCE` | `badminton-api` |
    | `CORS_ALLOWED_ORIGINS` | the deployed web application's origin |
+   | `DELEGATION_SECRET` | a random string of at least 32 characters, which signs AI agents' delegated tokens (Week 14) |
 
    The first four are required: `src/config.js` refuses to start without
-   them. `CORS_ALLOWED_ORIGINS` is comma-separated, and each entry is a
+   them. Without `DELEGATION_SECRET` the service still starts, but
+   `POST /v1/delegations` answers `503`, so no AI agent can be given access.
+   Generate one with
+   `node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))"`. `CORS_ALLOWED_ORIGINS` is comma-separated, and each entry is a
    full origin — scheme, host, and port — with no trailing slash. It must
    include the deployed web application and, while developing against the
    deployed service, `http://localhost:5173`. An origin missing here does
@@ -116,7 +123,9 @@ is that the data lives outside the process, which a redeploy shows just as well.
 The first request after a quiet period pays a cold start of a second or two.
 Wake it before demonstrating.
 
-`DATABASE_URL` is the only secret, and it is set in Vercel's dashboard. The
+`DATABASE_URL` and `DELEGATION_SECRET` are the only secrets, and both are
+set in Vercel's dashboard. A leaked `DELEGATION_SECRET` would let someone
+forge agent tokens, so it is never committed or shared. The
 other variables are environment-specific rather than secret: the OIDC
 addresses and the CORS allow-list differ per deployment, which is exactly
 why none of them is committed.
